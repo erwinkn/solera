@@ -295,7 +295,8 @@ def test_a_table_that_cannot_say_what_it_served_serves_nothing(columns, error):
 
 def test_a_table_answer_makes_the_dict_answers_dataframe():
     """Nested values as their rows read (a map as a dict), the pandas index a
-    column like any other, timestamps at pandas' nanoseconds."""
+    column like any other, every column of the table's type: where the rows
+    say less — a column of nulls, a duration's unit — the table's."""
 
     import datetime as dt
 
@@ -324,7 +325,17 @@ def test_a_table_answer_makes_the_dict_answers_dataframe():
         answer = {r["id"]: Loaded(r, version="1") for r in rows}
         take, _ = Served().read_table(table, "id", "v", ["a", "b"])
         wanted, _ = Served().read(answer, ["a", "b"], Loaded)
-        pd.testing.assert_frame_equal(frames.served(table, take, "v", pd.DataFrame), pd.DataFrame(wanted))
+        got = frames.served(table, take, "v", pd.DataFrame)
+        assert got.dtypes.astype(str).to_dict() == {
+            "id": "str",
+            "m": "object",
+            "at": "datetime64[us]",
+            "n": "Int64",
+            "i": "Int64",
+            "o": "Int64",
+        }
+        dict_form = frames.materialize(wanted, pd.DataFrame)  # its `o` holds only None: no type
+        pd.testing.assert_frame_equal(got, dict_form.astype({"o": "Int64"}))
     far = [
         {"id": "a", "at": dt.datetime(1000, 1, 1), "d": dt.timedelta(seconds=10**10)},
         {"id": "b", "at": dt.datetime(2026, 1, 1), "d": dt.timedelta(seconds=1)},
@@ -335,7 +346,8 @@ def test_a_table_answer_makes_the_dict_answers_dataframe():
     table = table.append_column("v", pa.array(["1", "2"]))
     take, _ = Served().read_table(table, "id", "v", ["a", "b"])
     wanted, _ = Served().read({r["id"]: Loaded(r, version="1") for r in far}, ["a", "b"], Loaded)
-    pd.testing.assert_frame_equal(frames.served(table, take, "v", pd.DataFrame), pd.DataFrame(wanted))
+    dict_form = frames.materialize(wanted, pd.DataFrame).astype({"d": "timedelta64[s]"})  # rows say us
+    pd.testing.assert_frame_equal(frames.served(table, take, "v", pd.DataFrame), dict_form)
     meta = pa.Table.from_pandas(pd.DataFrame({"id": ["a"], "v": ["1"], "n": [1]}).set_index("id"))
     take, _ = Served().read_table(meta, "id", "v", ["a"])
     assert frames.served(meta, take, "v", pd.DataFrame).to_dict("records") == [{"n": 1, "id": "a"}]

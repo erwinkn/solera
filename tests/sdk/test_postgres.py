@@ -1989,8 +1989,10 @@ async def test_a_source_reads_its_schemas_table_of_its_name_or_the_table_it_name
     assert store.can_serve(by_name)
     served = await store.serve(by_name, None, ctx)
     assert sorted(r["id"] for r in served.value) == ["a", "b"] and served.version == "20"
+    assert served.kinds == {"id": "text", "v": "integer", "at": "integer"}  # its columns' types
     keyed = Source(name, store="postgres", key="id", schema=schema, version_column="at")
-    assert {k: v.version for k, v in (await store.serve(keyed, ["b"], ctx)).items()} == {"b": "20"}
+    answer = await store.serve(keyed, ["b"], ctx)  # the kinds said once, on the whole answer
+    assert {k: v.version for k, v in answer.value.items()} == {"b": "20"} and answer.kinds["v"] == "integer"
     for table in (f"{name}_{{partition}}", f"public.{name}_{{partition}}"):
         named = Source("anything", store="postgres", table=table)
         assert [r["id"] for r in (await store.serve(named, None, ctx)).value] == ["c"]
@@ -2026,3 +2028,379 @@ async def test_an_unkeyed_source_arrives_as_the_type_asked_and_a_keyed_one_as_be
     groups = await keyed.load(ref, dict[str, pd.DataFrame], Keys({"a": 1, "b": 1}))
     assert {k: g.to_dict("records") for k, g in groups.items()} == {"a": [expected[0]], "b": [expected[1]]}
     assert dict(keyed.served.items()) == {"a": "10", "b": "20", "z": None}
+
+
+# -- a table read as a DataFrame keeps its column types, and is written back as it was ---------
+
+# Every type a table's column takes from a kind (`_COLUMNS`), a few more of the same kinds, and
+# JSON: a value of it, and the pandas dtype a DataFrame holds it in.
+TYPED = {
+    "big": ("bigint", 2, "Int64"),
+    "small": ("smallint", 1, "Int64"),
+    "flag": ("boolean", True, "boolean"),
+    "x": ("double precision", 1.5, "float64"),
+    "dec": ("numeric", D("1.50"), "object"),
+    "s": ("text", "a", "str"),
+    "vc": ("varchar(8)", "b", "str"),
+    "at": ("timestamptz", None, "datetime64[us, UTC]"),
+    "naive": ("timestamp", None, "datetime64[us]"),
+    "day": ("date", None, "date32[day][pyarrow]"),
+    "clock": ("time", None, "time64[us][pyarrow]"),
+    "took": ("interval", None, "timedelta64[us]"),
+    "raw": ("bytea", b"\x00r", "binary[pyarrow]"),
+    "doc": ("jsonb", {"k": [1, "two"]}, "object"),
+}
+
+
+def _typed_rows():
+    import datetime as dt
+
+    values = {
+        **{c: v for c, (_, v, _) in TYPED.items()},
+        "at": dt.datetime(2026, 1, 1, 12, tzinfo=dt.timezone(dt.timedelta(hours=1))),
+        "naive": dt.datetime(2026, 1, 1, 12, 30),
+        "day": dt.date(2026, 1, 1),
+        "clock": dt.time(12, 30, 1),
+        "took": dt.timedelta(days=2, seconds=5),
+    }
+    # each column with a value, a NULL, and its twin `none_…` NULL in every row
+    return [
+        {"id": "a", **values, **{f"none_{c}": None for c in TYPED}},
+        {"id": "b", **dict.fromkeys(TYPED), **{f"none_{c}": None for c in TYPED}},
+    ]
+
+
+def _column_types(store, out) -> dict[str, str]:
+    schema, name = out.config.get("schema", "public"), out.name
+    with store._connect() as conn, conn.cursor() as cur:
+        found = cur.execute(
+            "SELECT a.attname, format_type(a.atttypid, NULL) AS type FROM pg_attribute a "
+            "WHERE a.attrelid = to_regclass(%s) AND a.attnum > 0 AND NOT a.attisdropped",
+            (f'"{schema}"."{name}"',),
+        ).fetchall()
+    return {r["attname"]: r["type"] for r in found if r["attname"] != "_version"}
+
+
+async def test_a_dataframe_read_keeps_every_column_type_and_is_written_back_as_it_was(store):
+    """A table read as a DataFrame: each column of its type's dtype — an int
+    with NULLs `Int64`, not float64 (`2.0, NaN`); a column of NULLs alone of
+    its type, not `object` of None. Written back unchanged, to its table or
+    to a new one, every row is what it was, and a new table takes the types
+    the read had, but for what no dtype says: a decimal or JSON column of
+    NULLs alone (declared)."""
+
+    import pandas as pd
+
+    columns = {"id": "text", **{c: t for c, (t, _, _) in TYPED.items()}}
+    columns |= {f"none_{c}": t for c, (t, _, _) in TYPED.items()}
+    out = output(key="id", columns=columns)
+    written = await store.store(_typed_rows(), None, at(out, 1))
+    rows = sorted(await store.load(written.ref, list[dict], None), key=lambda r: r["id"])
+
+    frame = (await store.load(written.ref, pd.DataFrame, None)).sort_values("id", ignore_index=True)
+    dtypes = {c: str(t) for c, t in frame.dtypes.items()}
+    assert dtypes == {"id": "str", **{c: d for c, (_, _, d) in TYPED.items()}} | {
+        f"none_{c}": d for c, (_, _, d) in TYPED.items()
+    }
+    assert frame["big"].tolist() == [2, pd.NA] and frame["none_big"].isna().all()
+
+    again = await store.store(frame, written.ref, at(out, 2))  # the table it was read from
+    assert sorted(await store.load(again.ref, list[dict], None), key=lambda r: r["id"]) == rows
+
+    copy = output(key="id", columns={"none_dec": "numeric", "doc": "jsonb", "none_doc": "jsonb"})
+    copied = await store.store(frame, None, at(copy, 1))  # a new table, its types from the frame's
+    assert sorted(await store.load(copied.ref, list[dict], None), key=lambda r: r["id"]) == rows
+    widened = {"smallint": "bigint", "character varying": "text"}  # each kind's one type
+    source = _column_types(store, out)
+    assert _column_types(store, copy) == {c: widened.get(t, t) for c, t in source.items()}
+
+
+async def test_a_key_s_group_of_nulls_keeps_its_types(store):
+    """Each key's group as a DataFrame or an Arrow table (`dict[str, T]`):
+    a column NULL in every row of the group is still of its type."""
+
+    import pandas as pd
+    import pyarrow as pa
+
+    out = output(key="id", columns={"id": "text", "n": "bigint", "flag": "boolean"})
+    written = await store.store(
+        [{"id": "a", "n": 1, "flag": True}, {"id": "b", "n": None, "flag": None}], None, at(out, 1)
+    )
+    groups = await store.load(written.ref, dict[str, pd.DataFrame], Keys({"a": 1, "b": 1}))
+    assert {c: str(t) for c, t in groups["b"].dtypes.items()} == {
+        "id": "str",
+        "n": "Int64",
+        "flag": "boolean",
+    }
+    tables = await store.load(written.ref, dict[str, pa.Table], Keys({"b": 1}))
+    assert (
+        tables["b"].schema.field("n").type == pa.int64()
+        and tables["b"].schema.field("flag").type == pa.bool_()
+    )
+    empty = await store.load(written.ref, pd.DataFrame, Keys({"z": 1}))
+    assert {c: str(t) for c, t in empty.dtypes.items()} == {"id": "str", "n": "Int64", "flag": "boolean"}
+
+
+async def test_a_domain_column_is_read_as_its_base_type(store):
+    """Postgres describes a column of a domain by its base type."""
+
+    import pandas as pd
+
+    domain = f"d_{uuid.uuid4().hex[:8]}"
+    with store._connect() as conn, conn.cursor() as cur:
+        cur.execute(f"CREATE DOMAIN {domain} AS bigint")
+        conn.commit()
+    out = output(key="id", columns={"id": "text", "n": domain})
+    written = await store.store([{"id": "a", "n": None}], None, at(out, 1))
+    assert str((await store.load(written.ref, pd.DataFrame, None))["n"].dtype) == "Int64"
+
+
+async def test_types_of_no_kind_stay_python_objects_and_are_written_back(store):
+    """`timetz`, arrays and JSON have no kind: their columns are Python
+    objects whatever their values — a `timetz` keeps its offset, an array of
+    NULLs alone is not taken for its element's type, a JSON column is not
+    typed by what it holds — and each writes back: JSON arrays, numbers,
+    booleans and lists of objects too."""
+
+    import datetime as dt
+
+    import pandas as pd
+
+    columns = {"id": "text", "clock": "timetz", "tags": "int[]", "none_tags": "text[]", "doc": "jsonb"}
+    out = output(key="id", columns=columns)
+    plus2 = dt.timezone(dt.timedelta(hours=2))
+    written = await store.store(
+        [
+            {
+                "id": "a",
+                "clock": dt.time(12, tzinfo=plus2),
+                "tags": [1, 2],
+                "none_tags": None,
+                "doc": [{"k": 1}],
+            },
+            {"id": "b", "clock": None, "tags": None, "none_tags": None, "doc": 3},
+            {"id": "c", "clock": None, "tags": None, "none_tags": None, "doc": True},
+            {"id": "d", "clock": None, "tags": None, "none_tags": None, "doc": [1, "x", None]},
+        ],
+        None,
+        at(out, 1),
+    )
+    rows = sorted(await store.load(written.ref, list[dict], None), key=lambda r: r["id"])
+    frame = (await store.load(written.ref, pd.DataFrame, None)).sort_values("id", ignore_index=True)
+    assert {c: str(t) for c, t in frame.dtypes.items() if c != "id"} == dict.fromkeys(
+        columns.keys() - {"id"}, "object"
+    )
+    assert frame["clock"][0].utcoffset() == dt.timedelta(hours=2) and frame["doc"].tolist()[1:3] == [3, True]
+    again = await store.store(frame, written.ref, at(out, 2))
+    assert sorted(await store.load(again.ref, list[dict], None), key=lambda r: r["id"]) == rows
+
+
+async def test_an_instant_arrives_in_utc_whatever_the_session_s_time_zone(store):
+    import datetime as dt
+
+    import pandas as pd
+    from psycopg.conninfo import make_conninfo
+    from solera_postgres import PostgresStore
+
+    tokyo = PostgresStore(make_conninfo(DSN, options="-c TimeZone=Asia/Tokyo"))
+    out = output(key="id", columns={"id": "text", "at": "timestamptz"})
+    instant = dt.datetime(2026, 1, 1, 12, tzinfo=dt.UTC)
+    written = await tokyo.store([{"id": "a", "at": instant}, {"id": "b", "at": None}], None, at(out, 1))
+    [row, _] = sorted(await tokyo.load(written.ref, list[dict], None), key=lambda r: r["id"])
+    assert row["at"].utcoffset() == dt.timedelta(hours=9)  # psycopg's, in the session's zone
+    frame = (await tokyo.load(written.ref, pd.DataFrame, None)).sort_values("id", ignore_index=True)
+    assert str(frame["at"].dtype) == "datetime64[us, UTC]" and frame["at"][0] == pd.Timestamp(instant)
+    again = await tokyo.store(frame, written.ref, at(out, 2))
+    assert sorted(r["at"] for r in await tokyo.load(again.ref, list[dict], None) if r["at"]) == [instant]
+
+
+@pytest.fixture
+def typed_source():
+    """A table a source reads, its `n` NULL in every row; and one beside it
+    with a JSON column, a type of no kind."""
+
+    name = f"src_{uuid.uuid4().hex[:8]}"
+    sql(f"CREATE TABLE public.{name} (id text, n bigint, flag boolean, at bigint)")
+    sql(f"INSERT INTO public.{name} VALUES ('a', NULL, NULL, 10), ('b', NULL, true, 20)")
+    sql(f"CREATE TABLE public.{name}_doc (id text, n bigint, doc jsonb, at bigint)")
+    sql(f"""INSERT INTO public.{name}_doc VALUES ('a', NULL, '{{"k": 1}}', 10), ('b', NULL, NULL, 20)""")
+    yield name
+    sql(f"DROP TABLE public.{name}, public.{name}_doc")
+
+
+async def test_a_postgres_source_keeps_its_table_s_types_keyed_or_not(store, typed_source):
+    """A table read as a source arrives as an output's load does: its column
+    of NULLs alone `Int64`, unkeyed, keyed, and each key's group. Rows,
+    unannotated or `list[dict]`, are the rows they were."""
+
+    import pandas as pd
+    from solera.sdk import Ref, Source
+    from solera_worker.sources import SourceLoader
+
+    name = typed_source
+    ref = Ref(name, "postgres", {}, "")
+    expected = [
+        {"id": "a", "n": None, "flag": None, "at": 10},
+        {"id": "b", "n": None, "flag": True, "at": 20},
+    ]
+    whole = SourceLoader(Source(name, store="postgres", version_column="at"), store)
+    frame = (await whole.load(ref, pd.DataFrame, None)).sort_values("id", ignore_index=True)
+    assert frame.dtypes.astype(str).to_dict() == {"id": "str", "n": "Int64", "flag": "boolean", "at": "Int64"}
+    for t in (list[dict], None):
+        assert sorted(await whole.load(ref, t, None), key=lambda r: r["id"]) == expected
+
+    keyed = SourceLoader(Source(name, store="postgres", key="id", version_column="at"), store)
+    keys = Keys({"a": 1, "b": 1, "z": 1})
+    frame = await keyed.load(ref, pd.DataFrame, keys)
+    assert frame["n"].dtype == "Int64" and frame["id"].tolist() == ["a", "b"]
+    groups = await keyed.load(ref, dict[str, pd.DataFrame], keys)
+    assert {k: str(g["n"].dtype) for k, g in groups.items()} == {"a": "Int64", "b": "Int64"}
+    assert await keyed.load(ref, list[dict], keys) == expected
+    assert dict(keyed.served.items()) == {"a": "10", "b": "20", "z": None}
+
+    with_doc = SourceLoader(Source(f"{name}_doc", store="postgres", key="id", version_column="at"), store)
+    rows = await with_doc.load(Ref(f"{name}_doc", "postgres", {}, ""), pd.DataFrame, Keys({"a": 1, "b": 1}))
+    assert str(rows["n"].dtype) == "Int64" and rows["doc"].tolist() == [{"k": 1}, None]
+
+
+async def test_a_source_s_rows_reach_a_list_as_psycopg_read_them(store, typed_source):
+    """Kinds go beside a source's rows, never through Arrow: a list (or any
+    annotation that is not a DataFrame or a table) gets psycopg's rows, a
+    `timestamptz` in the session's zone, a uuid as a `UUID`."""
+
+    import datetime as dt
+    import typing
+    import uuid as uuids
+    from collections.abc import Sequence
+
+    from psycopg.conninfo import make_conninfo
+    from solera.sdk import Ref, Source
+    from solera_postgres import PostgresStore
+    from solera_worker.sources import SourceLoader
+
+    name = f"{typed_source}_u"
+    sql(f"CREATE TABLE public.{name} (id uuid, at timestamptz, ver bigint)")
+    sql(
+        f"INSERT INTO public.{name} VALUES ('00000000-0000-0000-0000-000000000001', '2026-01-01 12:00+00', 1)"
+    )
+    tokyo = PostgresStore(make_conninfo(DSN, options="-c TimeZone=Asia/Tokyo"))
+    try:
+        loader = SourceLoader(Source(name, store="postgres", version_column="ver"), tokyo)
+        for t in (list[dict], Sequence[dict], typing.Any, None):
+            [row] = await loader.load(Ref(name, "postgres", {}, ""), t, None)
+            assert isinstance(row["id"], uuids.UUID) and row["at"].utcoffset() == dt.timedelta(hours=9)
+    finally:
+        sql(f"DROP TABLE public.{name}")
+
+
+async def test_a_function_source_passes_its_kinds_beside_its_rows():
+    """`Loaded(rows, version=…, kinds=…)`, keyed `Loaded({key: Loaded(row,
+    version=…)}, kinds=…)`: a column of NULLs keeps its kind, and an empty
+    answer has the columns typed. A function's kind holds only where its
+    rows agree (1.5 said to be an integer stays 1.5); a name that is not a
+    kind fails the load, naming the source."""
+
+    import pandas as pd
+    from solera.sdk import Loaded, Ref, source
+    from solera_worker.sources import SourceLoader
+
+    kinds = {"id": "text", "n": "integer", "x": "integer"}
+
+    @source
+    async def whole(keys, ctx):
+        return Loaded([{"id": "a", "n": None, "x": 1.5}], version="1", kinds=kinds)
+
+    @source(key="id")
+    async def keyed(keys, ctx):
+        return Loaded(
+            {k: Loaded({"id": k, "n": None, "x": None}, version="1") for k in keys if k != "z"}, kinds=kinds
+        )
+
+    @source
+    async def typo(keys, ctx):
+        return Loaded([{"n": 1}], kinds={"n": "int"})
+
+    frame = await SourceLoader(whole).load(Ref("whole", "", {}, ""), pd.DataFrame, None)
+    assert frame.dtypes.astype(str).to_dict() == {"id": "str", "n": "Int64", "x": "float64"}
+    assert frame["x"].tolist() == [1.5]
+    groups = await SourceLoader(keyed).load(
+        Ref("keyed", "", {}, ""), dict[str, pd.DataFrame], Keys({"a": 1, "b": 1})
+    )
+    assert {k: str(g["n"].dtype) for k, g in groups.items()} == {"a": "Int64", "b": "Int64"}
+    empty = await SourceLoader(keyed).load(Ref("keyed", "", {}, ""), pd.DataFrame, Keys({"z": 1}))
+    assert empty.dtypes.astype(str).to_dict() == {"id": "str", "n": "Int64", "x": "Int64"} and len(empty) == 0
+    with pytest.raises(StoreError, match="source 'typo': its kinds name 'int', which is not a kind"):
+        await SourceLoader(typo).load(Ref("typo", "", {}, ""), pd.DataFrame, None)
+
+
+async def test_json_and_missing_values_are_written_by_the_column_s_type(store):
+    """A str bound for JSON is JSON text (`"12"` stores 12), `Jsonb("12")`
+    the string, a `Decimal` a number; a date in a dict fails the write. A
+    float NaN, pandas' NA or NaT bound for a column that is not a float's is
+    NULL; NaN bound for a float column stays NaN."""
+
+    import datetime as dt
+    import math
+
+    import pandas as pd
+    from psycopg.types.json import Jsonb
+
+    out = output(key="id", columns={"id": "text", "doc": "jsonb", "s": "text", "x": "double precision"})
+    rows = [
+        {"id": "a", "doc": "12", "s": math.nan, "x": math.nan},
+        {"id": "b", "doc": Jsonb("12"), "s": pd.NA, "x": 1.5},
+        {"id": "c", "doc": D("1.5"), "s": pd.NaT, "x": None},
+    ]
+    written = await store.store(rows, None, at(out, 1))
+    got = {r["id"]: r for r in await store.load(written.ref, list[dict], None)}
+    assert [got[k]["doc"] for k in "abc"] == [12, "12", D("1.5")]
+    assert [got[k]["s"] for k in "abc"] == [None, None, None]
+    assert math.isnan(got["a"]["x"]) and got["b"]["x"] == 1.5
+    with pytest.raises(WriteError, match="not JSON serializable"):
+        await store.store([{"id": "d", "doc": {"at": dt.date(2026, 1, 1)}}], written.ref, at(out, 2))
+
+
+async def test_a_new_table_never_takes_an_aware_time_for_a_time(store):
+    """An aware time (a `timetz`'s) has no kind: a table it would create
+    wants the column declared, from rows or from a DataFrame."""
+
+    import datetime as dt
+
+    import pandas as pd
+
+    aware = dt.time(12, tzinfo=dt.timezone(dt.timedelta(hours=2)))
+    for write in ([{"id": "a", "t": aware}], pd.DataFrame({"id": ["a"], "t": [aware]})):
+        with pytest.raises(WriteError, match="declare its type"):
+            await store.store(write, None, at(output(key="id"), 1))
+
+
+async def test_missing_values_in_rows_neither_type_a_new_table_nor_write_nan(store):
+    """A new table's columns are typed by the values not missing: NA among
+    ints is a bigint, NaN among strings text; and none is written as `nan`
+    (NumPy's NaN too). A NumPy scalar bound for JSON is written as it was."""
+
+    import numpy as np
+    import pandas as pd
+
+    out = output(key="id")
+    rows = [
+        {"id": "a", "n": pd.NA, "s": float("nan"), "t": np.float64("nan")},
+        {"id": "b", "n": 2, "s": "x", "t": "y"},
+    ]
+    written = await store.store(rows, None, at(out, 1))
+    got = sorted(await store.load(written.ref, list[dict], None), key=lambda r: r["id"])
+    assert got == [{"id": "a", "n": None, "s": None, "t": None}, {"id": "b", "n": 2, "s": "x", "t": "y"}]
+    doc = output(key="id", columns={"id": "text", "doc": "jsonb"})
+    written = await store.store([{"id": "a", "doc": np.int64(3)}, {"id": "b", "doc": True}], None, at(doc, 1))
+    assert {r["id"]: r["doc"] for r in await store.load(written.ref, list[dict], None)} == {"a": 3, "b": True}
+
+
+async def test_an_empty_keyed_source_answer_has_its_columns_typed(store, typed_source):
+    import pandas as pd
+    from solera.sdk import Ref, Source
+    from solera_worker.sources import SourceLoader
+
+    keyed = SourceLoader(Source(typed_source, store="postgres", key="id", version_column="at"), store)
+    empty = await keyed.load(Ref(typed_source, "postgres", {}, ""), pd.DataFrame, Keys({"zz": 1}))
+    assert len(empty) == 0
+    assert empty.dtypes.astype(str).to_dict() == {"id": "str", "n": "Int64", "flag": "boolean", "at": "Int64"}

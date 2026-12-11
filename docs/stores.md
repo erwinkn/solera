@@ -384,6 +384,40 @@ producer's return annotation.
   The payload's shape is the store's and `frames`' business only: the
   engine sees keys, versions and classes, never a table.
 
+  A loaded DataFrame keeps its columns' types, so it is written back as it
+  was read. Each column is in the dtype that holds its type with its
+  nulls: `Int64` for integers, `boolean`, `float64`, pandas 3's `str` for
+  text (a missing value NaN), `datetime64[us]` and `timedelta64[us]`, and
+  Arrow-backed dates, times and bytes. Timestamps come at microseconds, as
+  Postgres keeps them, so `astype("int64")` counts microseconds; an
+  instant (`timestamptz`) arrives in UTC, whatever the session's time zone.
+  A decimal, JSON, an array, a `timetz` or a column of two kinds stays
+  Python objects, as before. A store that knows its columns' kinds
+  (`frames.KINDS`, None for a type of no kind) passes them,
+  `frames.materialize(rows, t, kinds)`, and each column follows its kind,
+  not its values, so a column of nulls alone keeps its type. PostgresStore
+  takes them from each column's type. FileStore keeps the kinds a
+  DataFrame or Arrow write was read with, and uses one only where the
+  rows still agree (`frames.agreed`): a float column later patched with
+  ints is read as floats. FileStore's kinds only accumulate: a column a
+  later write drops keeps its kind, and its dtype in an empty load.
+  Without kinds a column takes the type every value agrees on, a missing
+  value (None, pandas' NA or NaT, a NaN) counting for none. A per-key load
+  (`dict[str, pd.DataFrame]`) slices one frame by key: a column has the
+  same dtype in every group, and each group only its own rows' columns, a
+  file with only its own. Before, pandas guessed: a `bigint` column holding 2,
+  NULL, 3 arrived as float64 `2.0, NaN, 3.0` and was written back as
+  `"2.0"`, which the column refused. A DataFrame input needs pyarrow and
+  pandas 2.3; a load without them says so.
+
+  What the nullable dtypes change for ordinary code: an `Int64` or
+  `boolean` column with a NULL gives `<NA>` in comparisons, so `np.where`
+  on them raises (`.fillna()` first) and `df[df.n != 1]` drops the NULL
+  rows; a date, time or bytes column shows `<NA>` for a NULL, not `None`;
+  a missing text value is NaN, which is truthy (`row.s or "x"` keeps NaN:
+  test `pd.isna`); and `datetime64[us]` meets `datetime64[ns]` in
+  `merge_asof` only after an `astype`.
+
 - **A type of your own:** build the `Prepared` yourself — native `Rows`
   of its keys, and `take(indices)`, the rows it stores:
 
@@ -534,7 +568,19 @@ Unkeyed rows (a list of dicts) or an Arrow table reach the consumer as its
 parameter asks — a DataFrame, a `pa.Table`, a list of rows — as an output a
 store wrote loads; any other value (bytes, a DataFrame the function built)
 is handed over as it is. The worker converts, once, for every loader: a
-function and a store's `serve` are never told the type asked for.
+function and a store's `serve` are never told the type asked for. Rows
+say their columns' types by their values alone, so a column of nulls
+alone has none (Python objects in a DataFrame); an Arrow table says it,
+and so does a loader that knows its columns' kinds
+(`solera.stores.frames.KINDS`, None for a type of no kind), said once on
+the whole answer: `Loaded(rows, version=…, kinds={"n": "integer"})`
+unkeyed, `Loaded({key: Loaded(row, version=…)}, kinds={…})` keyed. A
+DataFrame parameter then keeps them as an output's load does, a column of
+NULLs and no rows at all included. A function's kinds hold only where its
+rows agree (a 1.5 said to be an integer stays 1.5), and a name that is not
+a kind fails the load. PostgresStore's `serve` passes the kinds of the
+table's columns, so a table read as a source arrives as its outputs load;
+a list parameter gets psycopg's rows untouched.
 
 **As one Arrow table.** A keyed function may instead return one
 `Loaded(table, version=column)`: a pyarrow `Table` holding the source's key
@@ -545,8 +591,11 @@ is the same batch as the dict form: the rows of the keys asked, in key
 order, without the version column, as the parameter asks (a list, a
 DataFrame, a `pa.Table`); a key with no row was served absent; rows of keys
 not asked are dropped. A `pa.Table` parameter gets the table's own column
-types; a DataFrame is the one the dict form's rows make, dtypes included
-(built column by column from the table's values, pandas metadata ignored).
+types; a DataFrame holds each column in the dtype of its type (see
+**Values a store takes**), a time zone as the table has it, a map as
+dicts and a list as lists, pandas metadata ignored. It is the dict form's
+DataFrame, but where the table says more than its values: a column of
+nulls alone keeps its type, a duration its unit.
 A per-key parameter (`dict[str, pa.Table]`) gets each key's row as a
 one-row slice of the table. No rows served are the dict form's no rows,
 whatever `t`: an empty list, DataFrame or table with no columns.
@@ -651,7 +700,15 @@ Declare the table's columns (`Output(..., columns={"n": "bigint"})`, and
 migrations to change them): a table a write creates from inferred types
 holds what that first write happened to show. PostgresStore infers them
 when undeclared — from a DataFrame's schema, else from every value not
-null — refuses a column it cannot type, and logs what it inferred. A
+missing (`frames.is_missing`: None, pandas' NA or NaT, a NaN) — refuses
+a column it cannot type, and logs what it inferred. A dict, list, tuple
+or bool bound for a `json` or `jsonb` column is written as JSON; any
+other value as psycopg writes it, as it always was: a number as a
+number, a string as JSON text (`"12"` stores 12, `'{"k": 2}'` an
+object; `Jsonb("12")` stores the string). A value JSON cannot hold (a
+date in a dict) fails the write. Every write writes a missing value as
+NULL, but a NaN bound for a `double precision`, `real` or `numeric`
+column, where it is a value. A
 column may have any name Postgres holds (`p/p0`, `CaO_wt%`, `a "quoted"
 name`, `sélection`) and keeps it: every column name is quoted, and a `%` is
 written `U&"CaO_wt\0025"`, so no statement's text holds one for psycopg to
