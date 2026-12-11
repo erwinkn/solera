@@ -1411,7 +1411,7 @@ class Project:
         errors: Mapping[type, type] | None = None,
         build: str | None = None,
         name: str = "default",
-        sign_in: Callable | None = None,
+        sign_in: Callable | OpenID | None = None,
     ):
         """`default_store` holds every output that names no store: unless
         given, the store `$SOLERA_DATA_URL` names — a FileStore at a
