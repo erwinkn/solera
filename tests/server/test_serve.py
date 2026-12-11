@@ -129,6 +129,23 @@ def test_a_passed_probe_serves(tmp_path):
     assert '"status": "passed"' in out
 
 
+def test_serve_is_one_process_whatever_web_concurrency_says(tmp_path):
+    # Render sets WEB_CONCURRENCY to the CPUs, which uvicorn reads as its
+    # workers; with an app (not an import string) it exited instead.
+    port = free_port()
+    process = serve((tmp_path / "state").as_uri(), port, tmp_path, SOLERA_SELFTEST="0", WEB_CONCURRENCY="2")
+    try:
+        deadline = time.monotonic() + 120
+        while not listening(port):
+            assert process.poll() is None, stop(process)
+            assert time.monotonic() < deadline, "serve never listened"
+            time.sleep(0.2)
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=10) as response:
+            assert response.status == 200
+    finally:
+        stop(process)
+
+
 PROJECT_SRC = """
 from solera.sdk import Output, Project, asset
 

@@ -291,7 +291,10 @@ def _main():
             or f"http://{'127.0.0.1' if args.host in ('0.0.0.0', '::') else args.host}:{args.port}",
         )
         # A stop waits this long at most for open connections (long polls, streams).
-        uvicorn.run(app, host=args.host, port=args.port, timeout_graceful_shutdown=GRACEFUL_STOP)
+        # One process, whatever WEB_CONCURRENCY says (hosts such as Render set
+        # it, and uvicorn reads it as its workers): the engine is its state's
+        # only writer.
+        uvicorn.run(app, host=args.host, port=args.port, timeout_graceful_shutdown=GRACEFUL_STOP, workers=1)
         if code := getattr(app.state, "exit_code", 0):  # an engine that stopped writing (`api`)
             raise SystemExit(code)
         return
