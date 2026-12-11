@@ -83,7 +83,7 @@ async def test_a_start_over_that_writes_nothing_frees_its_output_at_the_end(sole
         "spans": dict(eng.m.partial_spans),
         "axis head": eng.m.axis_head("copy", ""),
         "walking": sorted(eng.m.walking()),
-        "stopped": full.stopped(eng),
+        "stopped": await full.stopped(eng),
     }
     await solera.cancel(reader["id"])
     assert task["status"] == "succeeded", state

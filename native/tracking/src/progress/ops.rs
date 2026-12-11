@@ -116,7 +116,9 @@ impl Tracking {
                 p.life,
                 p.own.as_ref().map(|o| (&o.output[..], o.life)),
             )?;
-            if read_digest(k, plan.reset, &plan.range) != p.expect {
+            if read_digest(k, plan.reset, &plan.range) != p.expect
+                || p.outside.iter().any(|(key, d)| k.key_digest(key) != *d)
+            {
                 return invalid("the edge's progress moved since the batch was planned");
             }
             keyed.push(k);
@@ -192,6 +194,43 @@ impl Tracking {
                     let loaded = loaded(&c.key).filter(|v| **v != c.version).cloned();
                     (c.key.clone(), Mark { reason, loaded })
                 };
+                if p.is_outside(&c.key) {
+                    // Pulled in outside the range (per-key §17): its piece is
+                    // another batch's, so a point says what it holds now, read
+                    // against that piece (no `seen`). Held back, it keeps what
+                    // it held, which needs none. Failing, it keeps what it held
+                    // as a point, as a key in the range does: the commit drops
+                    // it where its record says as much, and keeps it for a
+                    // canceled key, which its walk must meet again (KEY-9).
+                    if hold.contains(&c.key) {
+                        held.push(c.key.clone());
+                        marks.push(mark(Reason::Unsettled));
+                    } else if failed(&c.key) {
+                        marks.push(mark(Reason::Failed));
+                        points.push((
+                            c.key.clone(),
+                            Point {
+                                holding: c.held.clone(),
+                                reason: Reason::Failed,
+                                seen: None,
+                            },
+                        ));
+                    } else {
+                        let got = loaded(&c.key).unwrap_or(&c.version);
+                        if *got != c.version {
+                            marks.push(mark(Reason::Deviation));
+                        }
+                        points.push((
+                            c.key.clone(),
+                            Point {
+                                holding: Holding::of(got.as_version(), &p.conditions, &c.key),
+                                reason: Reason::Pulled,
+                                seen: None,
+                            },
+                        ));
+                    }
+                    continue;
+                }
                 if hold.contains(&c.key) {
                     held.push(c.key.clone());
                     marks.push(mark(Reason::Unsettled));
@@ -293,10 +332,16 @@ impl Tracking {
                 own_life: p.own.as_ref().map_or(0, |o| o.life),
                 output_commit,
                 keys: match &plan.mode {
-                    Mode::Keys(_) => Some(p.keys.iter().map(|c| c.key.clone()).collect()),
+                    Mode::Keys(_) => Some(p.planned().map(|c| c.key.clone()).collect()),
                     _ => None,
                 },
                 waiting: p.waiting.clone(),
+                pulled: p
+                    .keys
+                    .iter()
+                    .filter(|c| p.pulled.binary_search(&c.key).is_ok())
+                    .cloned()
+                    .collect(),
             });
             parts.push(Part::Batch(BatchProgress {
                 edge: p.edge.clone(),
@@ -309,6 +354,7 @@ impl Tracking {
                 points,
                 expect: p.expect,
                 fence: kept_unsure && !unsettled,
+                outside: p.outside.clone(),
             }));
         }
         for l in &plan.logs {

@@ -273,9 +273,8 @@ async def latest(
     inputs = planner.inputs(asset, partition)
     input = next(i for i in inputs if i.param == param)
     upstream = m.core_output(input.output, input.partition)
-    name = engine.manifest["assets"][asset]["outputs"][0]["name"]
-    own_id = output_id(name, partition)
-    own = m.core_output(name, partition)
+    own_id = held_id(engine, asset, partition, input)
+    own = core.tracking.output(own_id)
     core.attach(output_id(input.output, input.partition), own_id, *Tracking.outcome_outputs(edge))
     stored_only = bool(outcomes) and set(outcomes) <= set(STORED)
     now = (engine.clock(), m.deploy_number)  # whether a retry would take a failing key now
@@ -356,3 +355,42 @@ async def _page(
     if len(keys) > limit:
         return keys[:limit], keys[limit - 1]
     return keys, bound
+
+
+def held_id(engine, asset: str, partition: str, input) -> bytes:
+    """What says which input keys a per-key partition holds: its own output,
+    keyed like its input; for an asset whose outputs are keyed otherwise,
+    its links, keyed by input key (docs/per-key-processing.md §17)."""
+
+    if "rekeyed" in input.spec["each"]:
+        return Tracking.links_output(edge_id(asset, partition, input.param))
+    return output_id(engine.manifest["assets"][asset]["outputs"][0]["name"], partition)
+
+
+async def held_keys(core: Core, edge: bytes) -> list[str]:
+    """The input keys a re-keyed per-key partition holds: its links' keys."""
+
+    links = Tracking.links_output(edge)
+    found = core.tracking.output(links)
+    if found is None or not found["head"]:
+        return []
+    core.attach(links)
+    keys, after = [], None
+    while True:
+        rows, after = await core.run(
+            core.index.scan, found["layers"], found["head"], after=after, limit=10_000
+        )
+        keys += [row[0] for row in rows]
+        if after is None:
+            return keys
+
+
+async def fed_keys(core: Core, edge: bytes, keys: list[str], output: str) -> list[str]:
+    """The keys of a re-keyed per-key partition's output `output` that its
+    input keys `keys` feed: what they stand for downstream (§17)."""
+
+    if not keys:
+        return []
+    core.attach(Tracking.links_output(edge))
+    fed = await core.run(core.tracking.links_fed, edge, sorted(keys))
+    return fed.get(output) or []

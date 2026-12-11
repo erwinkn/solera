@@ -28,10 +28,10 @@ import obstore
 from obstore.exceptions import NotFoundError
 from solera._native import OutcomesMovedError, Tracking, UnsettledError
 
-from ..model import edge_id
+from ..model import edge_id, output_id
 from ..state import Conflict
 from . import Core, Generation, b64, canonical, outcomes, unb64
-from .loaded import rebuilding
+from .loaded import incomplete
 
 DYNAMIC_KEYS = 1_000_000  # a dynamic partitions output's elements, read from its commit's keys up to this
 
@@ -55,6 +55,9 @@ class Built:
     # What its progress is built from, again if the state moves: (plan, reports, producer, commit, each, params).
     again: tuple | None = None
     rebuilds: int = 0
+    # The last batch of a walk of a producer with a re-keyed output, leaving nothing owed:
+    # its commit makes the partition whole again, and releases its readers (STA-13).
+    whole: bool = False
 
     def payload(self) -> dict | None:
         """The commit's `core` field, as the model applies it."""
@@ -127,6 +130,21 @@ async def changes_of(core: Core, name: str, entry: dict):
         yield f.name
 
 
+async def links_delta(core: Core, entry: dict) -> bytes:
+    """A re-keyed batch's links delta (`links::encode_delta`): in the result,
+    or in the file the worker put beside it when too big for it (N13). It
+    holds at most a batch's keys."""
+
+    if entry.get("delta") is not None:
+        return unb64(entry["delta"])
+    path = entry["delta_path"]
+    try:
+        found = await obstore.get_async(core.engine.state.objects, path)
+    except (NotFoundError, FileNotFoundError):
+        raise Conflict(f"links: the batch's delta at {path} is gone") from None
+    return bytes(await found.bytes_async())
+
+
 async def build(core: Core, task: dict, attempt: str, prepared: dict, result: dict, outputs: dict) -> Built:
     """Build a batch's commit: each keyed output's commit and the keyed
     inputs' progress, joined into one event. Returns holding the locks of the
@@ -166,7 +184,7 @@ async def build(core: Core, task: dict, attempt: str, prepared: dict, result: di
                     )
                     for p, _ in keyed
                 ]
-                each = per_key(core, task, attempt, prepared, keyed, failed)
+                each = per_key(core, task, attempt, prepared, keyed, failed, result)
                 # The batch records name the output commit, built after: its number is foreseen,
                 # so the batch costs one call (4 ms per 10k keys), not two.
                 foreseen = next(
@@ -222,6 +240,26 @@ async def build(core: Core, task: dict, attempt: str, prepared: dict, result: di
                 built.counts[name] = {k: found[k] for k in ("commit", "live", "added", "updated", "removed")}
                 if dynamic:
                     built.elements[name] = await elements(core, name, partition, out, found)
+            if each is not None and (entry := (result.get("links") or {}).get(each["param"])):
+                # Its outputs keyed otherwise: each input key's claims, and their inverse, in the
+                # same decision (§17).
+                links, inverse = (
+                    Tracking.links_output(each["edge"]),
+                    Tracking.links_inverse_output(each["edge"]),
+                )
+                core.attach(links, inverse)
+                delta = await links_delta(core, entry)
+                found = delta and await core.run(
+                    core.tracking.links_commit,
+                    each["edge"],
+                    delta,
+                    path=outcomes.next_path(core, links, attempt),
+                    inverse_path=outcomes.next_path(core, inverse, attempt),
+                    time_ms=int(engine.clock() * 1000),
+                    producer=producer,
+                )
+                if found:
+                    events.append(found["event"])
             built.commits = list(events)
             if plan is not None:
                 if first != foreseen:  # an output built nothing, or moved meanwhile
@@ -238,11 +276,13 @@ async def build(core: Core, task: dict, attempt: str, prepared: dict, result: di
                 # Keys held back under a rebuild are this run's to take once the rebuild is done:
                 # its walk goes on, from the first key, over what is still owed.
                 if any(
-                    report[2] and rebuilding(core, plan["output"], plan["upstream_partition"], plan["head"])
+                    report[2] and incomplete(core, plan["output"], plan["upstream_partition"], plan["head"])
                     for (_, plan), report in zip(keyed, reports, strict=True)
                 ):
                     built.progress.update(key="", held=True)
                 built.walked = [p for p, _ in keyed] + logs
+                if m.rekeyed(task["asset"]) and last(prepared, built.progress):
+                    built.whole = await owes_nothing_else(core, task, prepared, result)
             elif events:
                 built.event = Tracking.join(events)
             return built
@@ -251,7 +291,57 @@ async def build(core: Core, task: dict, attempt: str, prepared: dict, result: di
         raise
 
 
-def per_key(core: Core, task: dict, attempt: str, prepared: dict, keyed: list, failed: dict) -> dict | None:
+def last(prepared: dict, walk: dict) -> bool:
+    """Whether a batch is its walk's last, as the engine will find (`more`)."""
+
+    plans = (prepared.get("plans") or {}).values()
+    done = all(p is None or p["final"] or p.get("done") for p in plans)
+    return done and not prepared.get("more") and not walk.get("held")
+
+
+async def owes_nothing_else(core: Core, task: dict, prepared: dict, result: dict) -> bool:
+    """Whether, this batch committed, the partition owes nothing: every key its
+    inputs owe now is one the batch ended (a failing one then waits, as a fresh
+    run's would). A key it held back or was interrupted in stays owed; so does
+    a key upstream moved since the batch planned, which this does not tell
+    apart: then the next run, or `settle`, says (one page of the planner's
+    owed keys, no batch made)."""
+
+    from .stale import owed_keys  # stale imports prepare, which imports this module
+
+    m, asset, partition = core.m, task["asset"], task["partition"]
+    rows = result.get("key_outcomes") or ()
+    ended = {row["key"] for row in rows}
+    # A key it ended as removed though upstream lists it (a load missed it, SRC-4) is owed
+    # once the batch commits: it was not before, so the page below cannot show it.
+    removed = sorted(row["key"] for row in rows if row.get("outcome") == "removed")
+    planner = core.engine.planner()
+    inputs = planner.inputs(asset, partition)
+    for input in inputs:
+        if input.kind != "incremental":
+            continue
+        plan = (prepared.get("plans") or {}).get(input.param) or {}
+        if plan.get("head") != (m.core_output(input.output, input.partition) or {}).get("head"):
+            return False
+        if plan.get("kind") != "core":  # a log: read to its head
+            if plan.get("to") != plan.get("head"):
+                return False
+            continue
+        upstream = m.core_output(input.output, input.partition)
+        if removed and upstream is not None:
+            core.attach(output_id(input.output, input.partition))
+            held, _ = await core.run(core.index.get, upstream["layers"], upstream["head"], removed)
+            if any(row[2] is not None for row in held):
+                return False
+        page = await owed_keys(core, asset, partition, input, planner, inputs, None, len(ended) + 1)
+        if page is None or set(page[0]) - ended:
+            return False
+    return True
+
+
+def per_key(
+    core: Core, task: dict, attempt: str, prepared: dict, keyed: list, failed: dict, result: dict
+) -> dict | None:
     """A per-key batch's outcomes as `progress` commits them: its per-key
     input's edge and place in the plan, the keys that did not succeed as the
     worker reported them, and the conditions the batch was planned under
@@ -268,11 +358,14 @@ def per_key(core: Core, task: dict, attempt: str, prepared: dict, keyed: list, f
     edge = edge_id(task["asset"], task["partition"], param)
     return {
         "edge": edge,
+        "param": param,
         "asset": task["asset"],
         "by": attempt,
         "input": plan["core"],
         "reported": [tuple(row) for row in failed.get(param) or ()],
         "conditions": conditions(core, edge, inputs[param], base),
+        # A re-keyed batch's keys pulled in after it was planned (§17): its keys too.
+        "pulled": [unb64(b) for b in ((result.get("links") or {}).get(param) or {}).get("pulled") or ()],
     }
 
 
@@ -302,6 +395,7 @@ async def progress(
                 reports,
                 producer=producer,
                 output_commit=output_commit,
+                pulled=(each or {}).get("pulled") or [],
                 **more,
             )
         except OutcomesMovedError:  # the edge moved since it caught up: again

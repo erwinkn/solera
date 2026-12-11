@@ -183,9 +183,12 @@ Incremental(output=None, *, include=None, exclude=None, batch_size=10_000, concu
   one key. A per-key function that can produce huge groups needs a
   smaller `batch_size` and `concurrency`, chosen by its author; Solera
   does not measure rows.
-- **Every output of the asset is keyed by the input's key** — `key=`
-  (the rows the call returns, any number) or `keyed=True` (one value).
-  Unkeyed outputs are rejected at registration. The call returns a value
+- **Every output of the asset is keyed** — `key=` (the rows the call
+  returns, any number) or `keyed=True` (one value). Unkeyed outputs are
+  rejected at registration. An output keyed by the input's key is the
+  common case, and the rest of this section describes it; an output keyed
+  by another column (an input keyed by path, an output by file id) records
+  which input keys each of its keys came from (§17). The call returns a value
   (one output) or `Result(outputs=…)`. An output the call does not return,
   or returns as `None`, is left as it is for that key: no change. Removal
   is explicit — `Patch(None, remove=[ctx.key])` takes the key out of that
@@ -511,7 +514,7 @@ outcome u8 · tries varint · deploy varint · forced varint · since varint · 
 
 | Field | |
 |---|---|
-| `outcome` | rejected, failed, retrying, canceled, timed out (the last two are interrupted keys, §5) |
+| `outcome` | rejected, failed, retrying, canceled, timed out (these two are interrupted keys, §5) |
 | `tries` | calls at this `upstream`; a varint, since a record can outlive any fixed width |
 | `deploy` | the deploy number (§13) the last try ran under, copied from the spec |
 | `forced` | the event counter of the latest forced request the last try ran under (below), copied from the spec; 0 if none |
@@ -1018,3 +1021,316 @@ Where the implementation (`solera/errors.py`, `solera/build.py`,
     `retry_for`), so changing it changes the deploy.
   - Deadlines are computed from the exact time, then rounded up; the
     backoff's exponent saturates.
+
+## 17. Re-keyed outputs
+
+A per-key asset's output may be keyed by something other than its input:
+SharePoint's files arrive keyed by path, and the BET tables are keyed by
+the file's id, which survives a move or a rename.
+
+```python
+@asset(
+    inputs={"file": Incremental("analytical_data_files", include=EXPORTS, each=True)},  # keyed by path
+    outputs=(Output("bet_params", store="postgres", key="file_id"),),                   # keyed by file id
+)
+async def bet_tables(ctx, file: list[dict], sharepoint):
+    ...
+    return rows  # every row carries its file_id
+```
+
+The function body is unchanged: its rows carry the output's key column,
+and the store reads each row's key from it, as it does for any keyed write
+(the per-key path stamps the input key only when the output is keyed by
+it). Registration tells the two cases apart: the output's `key` column is
+not the upstream's key column. An upstream declared `keyed=True` has no
+key column, so a per-key asset over it is never re-keyed.
+
+### The rules
+
+One principle decides every case: **the outputs are always what a fresh
+run over the current inputs would produce**, however the keys fell into
+batches and whatever happened before.
+
+1. **A call says which output keys it produced,** by returning them. The
+   links record them per input key: `a → S1, S9`, `b → S9`.
+2. **An output key's inputs are every input key that produced it:** the
+   links read backwards, `S9 ← a, b`.
+3. **An output key is computed from all its inputs together.** With one
+   input, that input's own call is the computation: no extra call. With
+   several, one more call is given all of them (`{a: …, b: …}`), and only
+   that output key is taken from it; `a`'s own rows for `S9` are not used.
+4. **A changed input key is called again,** then every output key it
+   produced before or produces now is computed from its current inputs.
+5. **A deleted input key is not called.** Each output key it produced is
+   computed from its remaining inputs (`S9 ← a, b`, `b` deleted: `S9`
+   from `a` alone), or removed if none remain, with no call.
+
+What a call returns follows §5: an output the call does not return, or
+returns as `None`, is not changed by it.
+
+### A batch keeps the partition consistent
+
+The partition holds one version of each input key (its progress), and
+**every output key it stores was computed from exactly those versions of
+its inputs.** A batch keeps this true by construction, whatever its keys:
+
+- **An owed input joins the batch.** `S9 ← a, b`; `a` changes; `b` is not
+  in the batch, but upstream holds it at 6 while the partition holds it
+  at 5. Computing `S9` from `a` and `b` at 6 would leave the partition
+  saying 5 for `b`: if `b` then went back to 5 upstream, nothing would be
+  owed and `S9` would keep data of a version that no longer exists. So `b`
+  joins the batch: called alone too (round 1), its links and its version
+  advance with the batch, and what it touches is computed in turn. And so
+  on, until no owed input is reached; usually that is zero or one more
+  round. A deleted input joins as a deletion.
+- **Every other input is read where the partition holds it.** An input
+  outside the batch that is not owed is read at upstream's head, which is
+  the version the partition holds: `S9` is computed from it, and it stays
+  as it is.
+- **An input read outside the plan is read at the version the engine
+  named, or not at all.** Upstream may move it after the batch planned: the
+  engine named `b` at 5, and the source serves it at 6. Computing `S9` from
+  6 would leave the partition saying 5, so `b` is held back, and with it
+  the group that reads it: they stay owed, nothing of theirs changes. This
+  holds for a key pulled in and for one round 2 reads where it stands, as
+  it does for the batch's own keys loaded otherwise than planned. What was
+  read goes in the batch's load report: a source's log records `b` at 6
+  (SRC-12), so the next batch pulls `b` in at 6. An output read in place
+  (a table) has no such report: the batch asks the engine, as for its own
+  keys, and a version or an absence that neither the output's log nor a
+  live attempt explains is an anomaly (ENG-17), held back with its group.
+- **An input read outside the plan and found absent is a deletion for
+  that batch alone.** `S9 ← a, b`; `a` changes, and the source fails to
+  serve `b` (a 404 during a sync), though its log still lists `b`. The
+  batch takes `b` in as a deletion, as SRC-4 does a key of its plan served
+  absent: `S9` is computed from `a` alone, and the partition records `b`
+  as removed. The source's log is not told, so `b` is owed again, and the
+  next run loads it and computes `S9` from both. No other consumer of the
+  source notices. Should `b`'s group not commit, `b` stays as it was, with
+  no record: nothing about `b` changed. The same holds for a key a key list
+  or `all` takes as it is and the load finds absent.
+
+A batch can so hold more keys than its batch size: a fresh run would
+read them too. The engine says which inputs are owed (at the batch's
+head, as it plans), and the batch's commit records the keys it pulled in
+as its own: their versions, their outcomes, its history.
+
+### Groups: a batch commits in groups, whole or not at all
+
+The batch keys that share an output key they touch, through the links or
+their calls' claims, are one **group**. `a` returns S1 and S9, `b`
+returns S9, `c` returns S3: `{a, b}` is a group (S1, S9), `{c}` another
+(S3). A group commits whole or not at all. When anything in it does not
+succeed (a key's call fails, is interrupted or held, the call computing
+one of its output keys fails, a parameter that takes one value is given
+two inputs, or the store refuses one of its output keys), every key of
+the group keeps its links and what it fed, and its outcome names the
+cause: `b`'s own failure, and for `a`, `samples: output key 'S9' is
+computed with b: <b's message>`, with `b`'s class and retry timing. The
+others commit: `c` writes S3.
+
+A key of a group that did not commit, whose record is not its own failure
+(it is blocked by another key's, canceled, or one of two inputs
+to a parameter that takes one), names the group's cause: the key whose own
+failure it is, or else, for a computation that failed, a refusal or a
+conflict among inputs outside the batch, the group's least key that keeps
+a record (not one a key list or `all` took as it is, which keeps none). So
+such a group is reachable from any of its keys: the batch that processes
+one of them brings the others along, the cause its record names and every
+key whose record names that cause (owed, each is pulled in as a claimant
+is). Such a member, retried alone by a retry pass or changed upstream,
+comes back with its group, never alone: `b/a.csv` deleted and `c/a.csv`
+returning X fail together, so X keeps the old rows until `c/a.csv`
+succeeds.
+
+A key whose record is its own failure (its call failed, a computation of
+its group failed, or the store refused one of its output keys) names
+nothing: the stored links bring such keys together again once one of them
+succeeds. `a` and `b` share S9; `a`'s call raises a transient error, `b`'s
+is rejected. Each of `a`'s retries calls `a` alone: `b` failed on its own,
+and waits for its input to change (KEY-3). When `a` succeeds, S9 is
+computed from `a` and `b` as it stands.
+
+A failure that names a cause never outlives or contradicts the cause's
+own: `a`'s record says it failed because `b` did, with `b`'s message, so
+whenever `b`'s record goes or changes, `a`'s goes with it, and `a` is owed
+with no failure. `b` goes back to the version the partition holds (its
+failure is moot, KEY-3), or succeeds at a new version, or fails again with
+another message: each time, the batch that processes `b` brings `a` along,
+and `a`'s outcome is what that batch makes of it. `b`'s record lists the
+keys whose records name it, so reaching them is a lookup, not a scan of
+the edge's failures. Where `a` is not brought along (it is not owed at the
+batch's head), its record goes all the same, and it keeps what it held.
+
+A store that writes a key's rows apart from the others (a table) writes
+a group's output keys together (`WriteContext.groups`, stores.md): a
+refused key leaves its whole group unwritten, so nothing written stays
+for a group that failed. An asset of several outputs cannot write a
+group across stores all or none, so a refusal fails its batch, as it does
+for any per-key asset of several outputs.
+
+A move, `run 12.csv` → `old/run 12.csv` in one upstream commit: the old
+path is a removal and the new one an add. `old/run 12.csv` returns `01AB`,
+so `01AB ← old/run 12.csv`, computed by that call; the old path no longer
+produces anything. Downstream sees one update of `01AB`.
+
+### Readers see a run whole
+
+Batches commit in walk order, and a batch removes an output key whenever
+its commit says so. So a run can leave its outputs, between two batches,
+in a state no fresh run produces: `run 12.csv` → `old/run 12.csv`, the old
+path first, one key a batch. The old path's batch removes `01AB` (its only
+input is gone), and the new path's batch, the next one, writes it again.
+
+Readers in Solera never see that gap. A producer with a re-keyed output
+holds its readers for each of its runs, as any producer does during a full
+run (STA-13): each commit is partial until the partition is whole again,
+and a reader's batch reads no partial commit (its task waits, saying
+`upstream incomplete`). The partition is whole again at the last batch of
+a run whose commit leaves nothing owed (the batch asks the planner for one
+page of owed keys, less the keys it ended): a plain, `all` or full run
+walked to the end, or a key list that took the rest. A key held back, or
+moved upstream behind the walk, is still owed, and readers wait for the
+next run. Or, once no task of the partition is under way, nothing is owed
+any more (upstream went back), which the engine's tick finds; a failing
+key whose retry is due does not count, since a fresh run fails it too. The reader of `bet_params` then reads the run's two commits as one
+difference: `01AB` held before and after, at another version, so one
+update. A program that reads `bet_params`'s table directly, outside
+Solera, can see `01AB` removed and written again across batches, as it
+can during a full run of several batches.
+
+With the new path first, nothing is removed even between batches: its
+batch returns `01AB`, and the links say the old path fed it, so the batch
+pulls the old path's deletion in and commits both together.
+
+A run canceled, failed or paused midway leaves the outputs partial: its
+readers wait, and an alarm names the outputs and a key the producer still
+owes, until the partition is whole again. A new path whose own call fails
+(rejected, say) returns no output key: `01AB` stays removed, as a fresh
+run over the current inputs would leave it.
+
+### Several inputs, one output
+
+A call may be given several input keys only if the parameter takes them:
+`dict[str, T]`, input key → value, and `ctx.key` is then unset. An asset
+whose parameter takes one value fails the batch's input keys concerned
+when two of them produce the same output key, with a message naming the
+output key and its inputs. When both are outside the batch (a redeploy
+took `dict` away, then the batch deletes a third input of their output
+key), the batch keys of that output key's group fail with the same
+message.
+
+```python
+@asset(
+    inputs={"files": Incremental("analytical_data_files", include="**/Titration/**", each=True)},
+    outputs=Output("titrations", store="postgres", key="sample_id"),
+)
+async def titrations(ctx, files: dict[str, list[dict]], sharepoint):
+    by_sample = {}
+    for path, [file] in files.items():
+        stem = path.rsplit(".", 1)[0]
+        by_sample.setdefault(stem.rsplit("/", 1)[1], {})[path.rsplit(".", 1)[1]] = file
+    return [parse_titration(sample, parts, sharepoint) for sample, parts in by_sample.items()]
+```
+
+`run-17.csv` alone returns a row for `run-17` from what it has; so does
+`run-17.pdf`. Both produce `run-17`, so `run-17` is computed by one call
+given both files. When either changes, `run-17` is computed again from
+both; when the PDF is deleted, from the CSV alone.
+
+### What is stored
+
+Three key indexes per partition, in the format of every key index
+(`key-index-format.md`):
+
+- **The output's index**, unchanged: one entry per output key (`01AB…`),
+  its presence and the generation that last wrote it. Downstream reads
+  only this.
+- **The links**, a record the core keeps beside its outcome records
+  (output id `\0l` + edge): one entry per input key the partition holds
+  (a batch processed it, and it was not deleted since), sorted by input
+  key, its value the output keys it feeds, one list per output (a list
+  equal to the previous output's is one byte). A key that feeds only
+  outputs keyed like the input has an empty entry: the links' keys are the
+  input keys the partition holds, so an upstream's new life without the
+  key removes its rows from those outputs too. For half the 182,576 paths
+  feeding only such an output, the empty entries add 0.96 MB.
+- **The inverse**, the links read backwards (output id `\0i` + edge), for
+  the output keys two input keys or more feed: one entry each, keyed by
+  the output's name, a NUL, then the output key, its value the input keys
+  that feed it. An output key of one input has none: the links already
+  say it, and most output keys have one (a file id has one path).
+
+```
+links    .../BET Data/2024/run 12.csv   [01AB3XK2Q…]
+         .../BET Data/2024/run 13.csv   [01Q7PLM9F…]
+         .../Titration/run-17.csv       [run-17]
+         .../Titration/run-17.pdf       [run-17]
+inverse  titrations\0 run-17            [.../Titration/run-17.csv, .../Titration/run-17.pdf]
+```
+
+Who feeds an output key a batch touches, in order:
+
+1. its entry in the inverse, if it has one: two inputs or more;
+2. else a batch key whose stored links name it: that key, its only input
+   (the inverse would hold it otherwise);
+3. else, if the output's index holds the key, the one input key the links
+   name, found by one pass over the links for every such key of the round
+   at once, a block of entries at a time and keeping only those asked;
+4. else nobody: the key is new.
+
+Case 3 is a move: `old/run 12.csv` returns `01AB`, which `run 12.csv`,
+outside the batch, produced alone. A batch of new files meets case 4
+(the index lacks their ids) and never reads the links whole.
+
+A batch commits the output's delta, the links' delta, the inverse's and
+what the input processed as one decision, so the records never disagree.
+The inverse gets an entry when an output key gains a second input, and
+loses it when the key falls back to one: the commit reads an output key's
+inputs before from its entry, or with none, from the batch's keys that
+named it and the owner the batch names for it (case 2 or 3), which it
+checks against that key's links. A batch reads the records by point
+lookups, for its own keys and the output keys they touch, and by the one
+pass of case 3: nothing of the partition is held in memory, so a batch's
+memory follows the batch, not the partition.
+
+Sizes, on the 182,576 Analytical Data paths (`bench/rekey`): the links
+take 5.4 MB (sorted by input key, neighbouring paths share their
+folders), the inverse nothing (one path per file id), and the file-id
+index itself 3.1 MB. The pass over those links takes 0.05 s. On a
+synthetic many-to-many of 273,512 links (each sample fed by 1 to 5
+consecutive paths), 3.1 MB of links and 6.2 MB of inverse for the 72,998
+samples of two paths or more.
+
+The links name only input keys a batch committed, so the partition holds
+each of them. A claimant the links name that neither the partition nor
+upstream holds is the engine's state contradicting itself: the batch
+fails with an error naming the edge, the input key and the output key,
+blaming none of its keys, rather than reading the claimant as deleted.
+
+The links answer three questions:
+
+| Question | Answered by |
+|---|---|
+| which output keys did `run 12.csv` produce (rules 4, 5) | a lookup in the links |
+| which input keys does `run-17` need (rules 2, 3) | a lookup in the inverse (two inputs or more); else the batch's own keys, or one pass over the links where the output holds the key |
+| which input keys does the partition hold | the links' keys: the planner reads them where it reads the asset's own output for an asset keyed like its input (`Value::Held`) |
+
+An asset whose outputs are all keyed like its input keeps neither.
+
+The links and the inverse live as long as the outputs they describe: an
+upstream's new life closes the edge, but the outputs keep their rows, so
+both stay, and the planner reads the links to remove what the new life
+lacks. They go when the asset's outputs start over. A per-key output
+whose key column changes starts over (a new life, as an output whose
+commit axis changes): it is cleared and rebuilt by a full run, its links
+and inverse with it, so its rows and the record of which input keys it
+holds never come from two key columns. A per-key asset's outputs start
+over together: when one does (a new key column, another store), so do the
+others. `parse` writes `by_path`, keyed like its input, and `samples`,
+re-keyed; `a` is deleted upstream, and before `parse` runs, `samples`
+moves to another store. The links that said `by_path` holds `a` go with
+`samples`'s life; were `by_path` kept, nothing would say it holds `a`, and
+`a`'s row would stay for good. The same goes for an asset whose outputs are
+all keyed like its input: what says which input keys it holds is its
+first output.

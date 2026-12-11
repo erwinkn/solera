@@ -286,7 +286,15 @@ class Views:
             return rows[0][2] if rows else None
 
         upstream = await version(found.output, found.partition)
-        held = {name: await version(name, partition) for name in names}
+        rekeyed = set(((found.spec.get("each") or {}).get("rekeyed") or {}).get("outputs") or ())
+        held = {name: await version(name, partition) for name in names if name not in rekeyed}
+        # An output keyed otherwise holds the keys the input key fed, each at its own version (§17).
+        fed = {}
+        if rekeyed:
+            edge = edge_id(asset, partition, input)
+            for name in sorted(rekeyed):
+                fed[name] = await core_outcomes.fed_keys(self.core, edge, [key], name)
+                held[name] = None
         # Its latest outcome and whether it is owed, as `/outcomes` serves them; with no edge
         # yet, the partition has read nothing: what upstream holds is owed.
         rows = await core_outcomes.latest(self, asset, partition, input, keys=[key])
@@ -312,7 +320,7 @@ class Views:
         elif outcome is not None:
             verdict = "failing"
         elif upstream is None:
-            had = last is not None or any(v is not None for v in held.values())
+            had = last is not None or any(v is not None for v in held.values()) or any(fed.values())
             head = self.m.core_output(found.output, found.partition)
             if not had and head is not None and head["head"]:  # upstream's retained history of it
                 changes, _ = await self.core.run(self.core.index.history, head["layers"], keys=[key], limit=1)
@@ -328,7 +336,12 @@ class Views:
             "upstream": found.output,
             "upstream_partition": found.partition,
             "upstream_generation": upstream,
-            "outputs": {name: {"present": v is not None, "generation": v} for name, v in held.items()},
+            "outputs": {
+                name: {"present": bool(fed[name]), "generation": None, "keys": fed[name]}
+                if name in fed
+                else {"present": v is not None, "generation": v}
+                for name, v in held.items()
+            },
             "patterns": {
                 "spec": found.spec.get("patterns"),
                 "included": included,

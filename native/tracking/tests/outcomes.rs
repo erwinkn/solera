@@ -371,6 +371,7 @@ impl World {
                 .random_bool(0.3)
                 .then(|| self.rng.random_range(0..300) as f64),
             retry_for: Some(self.rng.random_range(0..2000) as f64),
+            by: None,
         }
     }
 
@@ -427,6 +428,8 @@ impl World {
             waiting: vec![],
             expect: 0,
             records: 0,
+            pulled: vec![],
+            outside: vec![],
         };
         assert_eq!(
             replay.digest(),
@@ -1703,6 +1706,7 @@ impl World {
                     message: b"boom".as_slice().into(),
                     retry_after: None,
                     retry_for: Some(1000.0),
+                    by: None,
                 };
                 (key(k), r)
             })
@@ -2721,6 +2725,7 @@ impl Multi {
                 .random_bool(0.3)
                 .then(|| self.rng.random_range(0..300) as f64),
             retry_for: Some(self.rng.random_range(0..2000) as f64),
+            by: None,
         }
     }
 
@@ -3259,6 +3264,7 @@ fn a_retry_held_back_by_another_inputs_full_run_comes_again() {
             message: b"boom".as_slice().into(),
             retry_after: None,
             retry_for: None,
+            by: None,
         };
         let failed: BTreeMap<Key, Reported> = [(key("k1"), boom)].into();
         assert!(
@@ -3289,6 +3295,7 @@ fn a_retry_held_back_by_another_inputs_full_run_comes_again() {
             message: b"boom".as_slice().into(),
             retry_after: None,
             retry_for: None,
+            by: None,
         };
         let failed: BTreeMap<Key, Reported> = [(key("k1"), boom)].into();
         let loaded = vec![vec![(key("k1"), Ver::Int(2))], vec![]];
@@ -3654,6 +3661,7 @@ fn boom() -> Reported {
         message: b"boom".as_slice().into(),
         retry_after: None,
         retry_for: None,
+        by: None,
     }
 }
 
@@ -3773,5 +3781,125 @@ fn a_canceled_key_is_taken_by_the_next_batch() {
         let left = w.stored(&ix).await;
         assert_eq!(left.keys().collect::<Vec<_>>(), [&key("k2")]);
         assert!(taken(&w.planned(&ix, None, 10, Mode::Incremental).await).is_empty());
+    });
+}
+
+/// A re-keyed batch pulls in keys outside its plan (per-key §17): k1 is
+/// planned alone; k3, owed, is pulled in, and k2, which the consumer holds
+/// as upstream has it, is not. Its commit holds k3 at what upstream has,
+/// so the next plan does not take it; the batch's record keeps its planned
+/// counts and names k3 apart.
+#[test]
+fn a_key_pulled_in_outside_the_range_commits_with_the_batch() {
+    let rt = runtime();
+    let ix = index(&rt);
+    rt.block_on(async {
+        let mut w = scripted();
+        let c = w.counters;
+        w.input(&ix, &[("k1", 1), ("k2", 1), ("k3", 1)]).await;
+        let p = w.planned(&ix, None, 10, Mode::Incremental).await;
+        let ev = w.commit_of(&ix, &p, &[], &[], c).await.unwrap();
+        w.apply(ev);
+        w.input(&ix, &[("k1", 2), ("k3", 2)]).await;
+        let mut p = w.planned(&ix, None, 1, Mode::Incremental).await;
+        assert_eq!(taken(&p), [key("k1")]);
+        let req = w.request(None, 1, Mode::Incremental);
+        let view = w.t.view(&req).unwrap();
+        let (cands, pulled) = plan::pull(
+            &view,
+            &p,
+            0,
+            &[key("k2"), key("k3")],
+            &Default::default(),
+            &OneIndex(&ix),
+        )
+        .await
+        .unwrap();
+        let classes: Vec<(Key, Class)> = cands.iter().map(|c| (c.key.clone(), c.class)).collect();
+        assert_eq!(
+            classes,
+            [(key("k2"), Class::Unchanged), (key("k3"), Class::Updated)]
+        );
+        let pulled = plan::Pulled::decode(&pulled.encode()).unwrap();
+        assert_eq!(pulled.cands.len(), 1);
+        p.amend(0, &pulled).unwrap();
+        assert_eq!(taken(&p), [key("k1"), key("k3")]);
+        assert_eq!(p.inputs[0].counts(), [0, 1, 0, 0]);
+        let report = InputReport::default();
+        let ops = w.t.progress_ops(&p, &[report], b"", None).unwrap();
+        assert_eq!(ops.records[0].pulled.len(), 1);
+        assert_eq!(ops.records[0].counts, [0, 1, 0, 0]);
+        let ev = w.commit_of(&ix, &p, &[], &[], c).await.unwrap();
+        w.apply(ev);
+        let next = w.planned(&ix, None, 10, Mode::Incremental).await;
+        assert!(
+            taken(&next).is_empty(),
+            "k3 is held at 2: {:?}",
+            taken(&next)
+        );
+    });
+}
+
+/// A pulled-in key that fails keeps what it held, and its failure is
+/// recorded as any batch key's; a pull whose key's progress moved since is
+/// refused at commit.
+#[test]
+fn a_pulled_in_key_fails_as_a_batch_key_and_is_guarded() {
+    let rt = runtime();
+    let ix = index(&rt);
+    rt.block_on(async {
+        let mut w = scripted();
+        let c = w.counters;
+        w.input(&ix, &[("k1", 1), ("k3", 1)]).await;
+        let p = w.planned(&ix, None, 10, Mode::Incremental).await;
+        let ev = w.commit_of(&ix, &p, &[], &[], c).await.unwrap();
+        w.apply(ev);
+        w.input(&ix, &[("k1", 2), ("k3", 2)]).await;
+        let req = w.request(None, 1, Mode::Incremental);
+        let mut p = w.planned(&ix, None, 1, Mode::Incremental).await;
+        let view = w.t.view(&req).unwrap();
+        let (_, pulled) = plan::pull(
+            &view,
+            &p,
+            0,
+            &[key("k3")],
+            &Default::default(),
+            &OneIndex(&ix),
+        )
+        .await
+        .unwrap();
+        p.amend(0, &pulled).unwrap();
+        // Another batch takes k3 first: the pulled key's progress moved.
+        let other = w.planned(&ix, Some(key("k2")), 10, Mode::Incremental).await;
+        assert_eq!(taken(&other), [key("k3")]);
+        let ev = w.commit_of(&ix, &other, &[], &[], c).await.unwrap();
+        w.apply(ev);
+        let refused = w.commit_of(&ix, &p, &[], &[], c).await;
+        assert!(
+            refused.unwrap_err().contains("moved"),
+            "a moved pull is refused"
+        );
+        // Upstream moves k3 again, and a pull fails it: the record stands.
+        w.input(&ix, &[("k3", 3)]).await;
+        let req = w.request(None, 1, Mode::Incremental);
+        let mut q = w.planned(&ix, None, 1, Mode::Incremental).await;
+        let view = w.t.view(&req).unwrap();
+        let (_, pulled) = plan::pull(
+            &view,
+            &q,
+            0,
+            &[key("k3")],
+            &Default::default(),
+            &OneIndex(&ix),
+        )
+        .await
+        .unwrap();
+        q.amend(0, &pulled).unwrap();
+        let ev = w
+            .commit_of(&ix, &q, &[("k3", Kind::Failed)], &[], c)
+            .await
+            .unwrap();
+        w.apply(ev);
+        assert!(w.stored(&ix).await.contains_key(&key("k3")));
     });
 }

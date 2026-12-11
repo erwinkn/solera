@@ -20,6 +20,7 @@ pub(crate) mod index_py;
 pub mod layers;
 mod layers_py;
 mod lineage_py;
+mod links_py;
 mod retain_py;
 pub mod rows;
 pub mod sort;
@@ -992,6 +993,7 @@ fn solera_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     layers_py::register(m)?;
     index_py::register(m)?;
     tracking_py::register(m)?;
+    m.add_class::<links_py::LinksResolver>()?;
     commit_py::register(m)?;
     lineage_py::register(m)?;
     retain_py::register(m)?;

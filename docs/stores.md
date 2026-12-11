@@ -73,6 +73,7 @@ class Reader(Protocol):                                        # what `reads()` 
 | `generation` | a number the engine assigns each attempt on a partition, larger for every later attempt; `None` outside an attempt |
 | `worker_id` | which process runs the attempt: an attempt started twice has one generation and two workers, and only the one that owns it may write |
 | `each` | a per-key asset's batch of one output: each key's rows are its own call's, so the store may leave out a key the table refuses (`Written.refused`) |
+| `groups` | with `each`, the keys written or removed that must go together, each mapped to its group's number: a re-keyed output's keys computed from inputs they share (per-key §17). A key it does not name is a group of its own; `None`, every key is |
 
 **`store(write, prior, context) -> Written(ref)`** applies a write and
 returns a ref to the new content; the worker stamps the ref with the
@@ -262,8 +263,11 @@ such a batch under a savepoint sent in its first round trip. If the
 rows break the table (SQLSTATE class 22, a value it cannot take: text in
 a float column, a NUL byte; or 23, a constraint: a CHECK, a duplicate
 primary key), it rolls back to the savepoint and writes the batch again a
-key at a time, each under a savepoint of its own, leaving out the keys
-refused. Any other error (a lost connection, a lock timeout, a
+group at a time, each under a savepoint of its own: a key's rows, or for
+a group of `WriteContext.groups` every key's rows and removals. A group
+the table refuses any key of is left out whole, and each of its keys is
+reported refused with the table's message, so nothing written stays for
+a group that fails. Any other error (a lost connection, a lock timeout, a
 serialization failure, a denied permission, the version check) fails the
 whole write as before. A per-key asset of several outputs cannot write
 all of a key's outputs or none across stores: a refusal still fails its
@@ -273,6 +277,18 @@ batch. Outside a per-key batch there is no key to blame: a class 22 or
 ```
 partition holds a@3 b@3 c@3, n > 0; per-key attempt 7 writes:
 Patch({a: [n=1], b: [n=-1], c: [n=1]})  → refused={b: "CheckViolation: …"}       a@7 b@3 c@7
+```
+
+A re-keyed output (per-key §17) passes its groups: `01AB` and `01EF` are
+computed from the files they share, `01CD` apart. A moved file's new path
+and the removal of its old one, when one batch meets both (the new path's
+batch pulls the removal in through the links), are one group: a table
+refusing the new path's rows leaves the old ones in place.
+
+```
+partition holds 01AB@3 01CD@3 01EF@3, n < 100; per-key attempt 7 writes, groups={01AB: 0, 01EF: 0}:
+Patch([01AB n=100, 01CD n=7, 01EF n=99])  → refused={01AB: "CheckViolation: …", 01EF: "CheckViolation: …"}
+                                            01AB@3 01CD@7 01EF@3
 ```
 
 **A write arrives unresolved.** Today the worker compares a keyed write

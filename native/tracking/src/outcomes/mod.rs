@@ -56,6 +56,15 @@ pub fn output_id(kind: u8, edge: &[u8]) -> Id {
 pub const FAILURES: u8 = b'f';
 pub const DUE: u8 = b'd';
 pub const PASS: u8 = b'p';
+/// A re-keyed per-key asset's links ([`crate::links`]): unlike the records,
+/// they outlive the edge's reset and its close, since they describe what
+/// the asset's outputs hold, and the outputs outlive both (an upstream's new
+/// life closes the edge; the planner then reads the links as what the
+/// partition holds). They go as the outputs go: retired with them.
+pub const LINKS: u8 = b'l';
+/// The links read backwards ([`crate::links`]): written with them, and
+/// living and going as they do.
+pub const INVERSE: u8 = b'i';
 
 /// The conditions records refer to, by the digest of their encoding.
 pub type Conds = BTreeMap<u64, Arc<Conditions>>;
@@ -125,6 +134,15 @@ pub struct Record {
     pub on_cond: u64,
     pub at: u64,
     pub held: Held,
+    /// The key whose failure this one's is (`Reported::by`), its cause. A
+    /// record never outlives or contradicts its cause's: when the cause's
+    /// record goes or changes, this one goes, and the key is owed with none.
+    pub by: Option<Key>,
+    /// The keys whose records name this one as their cause, made by the
+    /// same commit, sorted: what a change of this record reaches directly.
+    /// A key's record may have changed since; it is one of them only while
+    /// its record still names this key.
+    pub dependents: Vec<Key>,
 }
 
 impl Record {
@@ -143,6 +161,16 @@ impl Record {
                 e.uv(*c);
             }
         }
+        // Last, each tagged and only when set: a record written before them
+        // decodes as it was.
+        if let Some(by) = &self.by {
+            e.u8(1);
+            e.bytes(by);
+        }
+        if !self.dependents.is_empty() {
+            e.u8(2);
+            crate::links::put_keys(&mut e, &self.dependents);
+        }
         e.buf
     }
 
@@ -158,13 +186,27 @@ impl Record {
             2 => Held::Version(d.ver()?, d.uv()?),
             t => return format(format!("held tag {t}")),
         };
-        d.end()?;
+        let (mut by, mut dependents) = (None, vec![]);
+        while !d.done() {
+            match d.u8()? {
+                1 if by.is_none() && dependents.is_empty() => by = Some(d.bytes()?.into()),
+                2 if dependents.is_empty() => {
+                    dependents = crate::links::get_keys(&mut d)?;
+                    if dependents.is_empty() || dependents.windows(2).any(|w| w[0] >= w[1]) {
+                        return format("a record's dependents are sorted, distinct and not empty");
+                    }
+                }
+                t => return format(format!("a record's tail tagged {t}")),
+            }
+        }
         Ok(Record {
             stored,
             on,
             on_cond,
             at,
             held,
+            by,
+            dependents,
         })
     }
 
@@ -862,7 +904,7 @@ impl Tracking {
 
 /// What B3's parts do to an edge's records, applied after them: a reset
 /// starts the records over (they failed against a progress that is gone),
-/// a close drops them, a rename moves them.
+/// a close drops them, a rename moves them. The links stay but for a rename.
 pub(crate) fn follow(p: &Part, t: &mut Tracking) {
     let keyed = |t: &Tracking, edge: &[u8]| {
         t.edges
@@ -895,7 +937,7 @@ pub(crate) fn follow(p: &Part, t: &mut Tracking) {
             t.per_key.remove(&c.edge);
         }
         Part::EdgeRename(r) if r.from != r.to && keyed(t, &r.from) => {
-            for kind in [FAILURES, DUE, PASS] {
+            for kind in [FAILURES, DUE, PASS, LINKS, INVERSE] {
                 if let Some(o) = t.outputs.remove(&output_id(kind, &r.from)) {
                     t.outputs.insert(output_id(kind, &r.to), o);
                 }
@@ -930,8 +972,20 @@ mod tests {
             on_cond: 9,
             at: 12,
             held: Held::Version(Ver::Bytes(b"etag".as_slice().into()), 8),
+            by: None,
+            dependents: vec![],
         };
         assert_eq!(Record::decode(&r.encode()).unwrap(), r);
+        let blocked = Record {
+            by: Some(b"a.csv".as_slice().into()),
+            ..r.clone()
+        };
+        assert_eq!(Record::decode(&blocked.encode()).unwrap(), blocked);
+        let cause = Record {
+            dependents: vec![b"b.csv".as_slice().into(), b"c.csv".as_slice().into()],
+            ..r.clone()
+        };
+        assert_eq!(Record::decode(&cause.encode()).unwrap(), cause);
         let absent = Record {
             held: Held::Absent,
             ..r
@@ -1017,5 +1071,57 @@ mod tests {
             .contains(&("output", output_id(PASS, b"e").to_vec().into())));
         apply(&mut t, vec![done]).unwrap();
         assert!(t.per_key.get(b"e".as_slice()).unwrap().pass.is_none());
+    }
+
+    /// The links outlive the edge's close (the outputs keep what they
+    /// describe) and go when retired, which an open edge refuses.
+    #[test]
+    fn links_outlive_the_edge_and_go_with_a_retire() {
+        use crate::event::{Event, Part};
+        use crate::progress::{EdgeClose, EdgeOpen};
+        use crate::retain::Retire;
+        let mut t = Tracking::new();
+        let apply = |t: &mut Tracking, parts| t.apply(&Event::of(parts).encode());
+        let open = || {
+            Part::EdgeOpen(EdgeOpen {
+                edge: b"e".as_slice().into(),
+                input: b"items".as_slice().into(),
+                keyed: true,
+            })
+        };
+        apply(&mut t, vec![open()]).unwrap();
+        let links = output_id(LINKS, b"e");
+        t.outputs.insert(
+            links.clone(),
+            crate::state::Output {
+                life: 7,
+                ..Default::default()
+            },
+        );
+        let retire = || {
+            Part::Retire(Retire {
+                output: links.clone(),
+            })
+        };
+        assert!(apply(&mut t, vec![retire()]).is_err()); // the edge is open
+        apply(
+            &mut t,
+            vec![Part::EdgeClose(EdgeClose {
+                edge: b"e".as_slice().into(),
+            })],
+        )
+        .unwrap();
+        assert_eq!(t.life(&links), 7);
+        apply(&mut t, vec![open()]).unwrap(); // the same edge again: its links are there
+        assert_eq!(t.life(&links), 7);
+        apply(
+            &mut t,
+            vec![Part::EdgeClose(EdgeClose {
+                edge: b"e".as_slice().into(),
+            })],
+        )
+        .unwrap();
+        apply(&mut t, vec![retire()]).unwrap();
+        assert_eq!(t.life(&links), 0);
     }
 }

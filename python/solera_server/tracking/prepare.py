@@ -20,7 +20,7 @@ import math
 from solera._native import Tracking, UnsettledError
 
 from ..model import edge_id, output_id
-from . import WALK, Core, Generation, Redeployed, canonical, outcomes, output_pin
+from . import WALK, Core, Generation, Redeployed, b64, canonical, outcomes, output_pin
 from .commit import HeldBack
 from .full import dynamic_sets, held
 
@@ -126,9 +126,10 @@ async def _prepare(core: Core, task: dict, run: dict, attempt: str | None) -> di
             core.attach(*Tracking.outcome_outputs(edge))  # the plan reads its failing keys' records
             # What the partition holds is its own output's keys: where its edge cannot say
             # (an upstream's new life), a key it holds that upstream lacks is removed.
-            name = engine.manifest["assets"][task["asset"]]["outputs"][0]["name"]
-            if m.core.output(output_id(name, task["partition"])) is not None:
-                own = output_id(name, task["partition"])
+            # A re-keyed asset's output has other keys: its links' keys are the input's (§17).
+            found = outcomes.held_id(engine, task["asset"], task["partition"], per_key)
+            if m.core.output(found) is not None:
+                own = found
                 core.attach(own)
             if again and own is not None:
                 core.record(Tracking.event_reset(edge, True))
@@ -236,6 +237,8 @@ async def _prepare(core: Core, task: dict, run: dict, attempt: str | None) -> di
             }
             if input.spec.get("each") is not None:  # one call per key, this many at once
                 pins[input.param]["each"] = input.spec["each"]
+                if "rekeyed" in input.spec["each"]:  # its outputs keyed otherwise: what its keys fed
+                    pins[input.param]["links"] = await links(core, edges[input.param], summary["plan"], n)
             plans[input.param] = {
                 "kind": "core",
                 "core": n,
@@ -265,6 +268,18 @@ async def _prepare(core: Core, task: dict, run: dict, attempt: str | None) -> di
         if attempt is not None:
             core.plans[attempt] = plan_bytes
     return prepared
+
+
+async def links(core: Core, edge: bytes, plan: bytes, n: int) -> dict:
+    """What a re-keyed batch's worker needs of its links (§17): `known`, what
+    each of its input keys fed (`Tracking.links_known`, base64). The worker
+    asks for the rest as it goes (`attempts.links`): who claims the output
+    keys it touches, and which inputs outside it are owed."""
+
+    core.attach(Tracking.links_output(edge), Tracking.links_inverse_output(edge))
+    keys, _, _ = Tracking.plan_keys(plan, n)
+    known = await core.run(core.tracking.links_known, edge, keys)
+    return {"known": b64(known)}
 
 
 def restarted(core: Core, task: dict, input) -> bool:

@@ -8,7 +8,8 @@ use std::sync::Arc;
 
 use crate::codec::{Dec, Enc, Ver};
 use crate::error::{format, Result};
-use crate::progress::{Conditions, Key, KeyRange, Reason, Slice};
+use crate::plan::Cand;
+use crate::progress::{Class, CondTable, Conditions, Holding, Key, KeyRange, Reason, Slice};
 use crate::state::Id;
 
 pub const RECORD_FORMAT: u8 = 5;
@@ -64,6 +65,10 @@ pub struct Record {
     /// Failing keys the plan met and left to their retry, tried at what
     /// upstream has now (B6): lineage leaves them out.
     pub waiting: Vec<Key>,
+    /// Keys a re-keyed batch pulled in after it was planned (per-key §17),
+    /// as the engine took them, sorted: the one input lineage cannot
+    /// recompute from the replaced slice. Outside `counts` and `digest`.
+    pub pulled: Vec<Cand>,
 }
 
 impl Record {
@@ -113,6 +118,20 @@ impl Record {
         e.uv(self.waiting.len() as u64);
         for k in &self.waiting {
             e.bytes(k);
+        }
+        // Last, and only when there are any: a record written before it decodes as it was.
+        if !self.pulled.is_empty() {
+            let mut t = CondTable::default();
+            let mut body = Enc::new();
+            body.uv(self.pulled.len() as u64);
+            for c in &self.pulled {
+                body.bytes(&c.key);
+                body.u8(c.class as u8);
+                body.version(c.version.as_version());
+                c.held.encode(&mut body, &mut t);
+            }
+            t.encode(&mut e);
+            e.buf.extend_from_slice(&body.buf);
         }
         e.buf
     }
@@ -180,6 +199,18 @@ impl Record {
         let waiting = (0..d.count()?)
             .map(|_| d.bytes().map(Key::from))
             .collect::<Result<_>>()?;
+        let mut pulled = vec![];
+        if !d.done() {
+            let conds = CondTable::decode(&mut d)?;
+            for _ in 0..d.count()? {
+                pulled.push(Cand {
+                    key: d.bytes()?.into(),
+                    class: Class::from_u8(d.u8()?)?,
+                    version: d.ver()?,
+                    held: Holding::decode(&mut d, &conds)?,
+                });
+            }
+        }
         d.end()?;
         Ok(Record {
             producer,
@@ -201,6 +232,7 @@ impl Record {
             output_commit,
             keys,
             waiting,
+            pulled,
         })
     }
 }
@@ -235,6 +267,7 @@ mod tests {
             output_commit: None,
             keys: None,
             waiting: vec![],
+            pulled: vec![],
         }
     }
 

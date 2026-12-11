@@ -543,7 +543,8 @@ class Model:
         manifest = e["manifest"]
         if e["deploy"] != self.deploy:
             self.deploy_number += 1
-        previous = (self.manifest or {}).get("outputs") or {}
+        before = self.manifest or {}
+        previous = before.get("outputs") or {}
         stores_before = (self.manifest or {}).get("stores") or {}
         sources_before = set((self.manifest or {}).get("sources") or ())
         assets_before = set((self.manifest or {}).get("assets") or ())
@@ -553,7 +554,7 @@ class Model:
         reset, producers = self._reset(
             {name: o.get("store") for name, o in previous.items()},
             assets_before,
-            {name: axis(o) for name, o in previous.items()},
+            {name: axis(before, name) for name in previous},
         )
         # What an output life left in the store it was removed or moved from: a cleanup
         # task deletes it, once due and no pin predates the reset (K25). A source's data
@@ -685,8 +686,16 @@ class Model:
             for name, store in stores.items()
             if name not in outputs
             or outputs[name].get("store") != store
-            or axes.get(name, axis(outputs[name])) != axis(outputs[name])
+            or axes.get(name, axis(manifest, name)) != axis(manifest, name)
         }
+        # A per-key asset's outputs start over together: what says which input keys its
+        # partitions hold (its first output, or its links, per-key §17) starts over with any
+        # of them, and an output left as it was would keep rows of keys nobody tracks.
+        for entry in assets.values():
+            names = [o["name"] for o in entry.get("outputs") or ()]
+            each = any(i.get("each") is not None for i in (entry.get("inputs") or {}).values())
+            if each and reset & set(names):
+                reset |= {name for name in names if name in stores}
         for name in reset:
             self.reset_at[("output", name)] = self.deploy_number
         reset |= {k[0] for k in self.heads} - set(outputs)  # any other name no longer declared
@@ -1029,7 +1038,8 @@ class Model:
             self.heads[(name, partition)] = {**head, "run": e["run"], "attempt": e["attempt"], "at": at}
         for name in commit.get("repaired", ()):  # its attempt deleted what dead writers left
             self.repairs.pop((name, partition), None)
-        self._spans(asset, partition, heads_before)
+        # The last commit of a walk that leaves nothing owed: the partition is whole again.
+        self._spans(asset, partition, heads_before, bool(commit.get("final") and commit.get("whole")))
         record = self._partition(asset, partition)
         for field in ("definition", "config", "context"):  # what it was made under: staleness compares
             if field in commit:
@@ -1384,13 +1394,18 @@ class Model:
             lo <= at and (hi is None or at < hi) for lo, hi in self.partial_spans.get((output, partition), ())
         )
 
-    def _spans(self, asset: str, partition: str, before: dict) -> None:
+    def _spans(self, asset: str, partition: str, before: dict, whole: bool) -> None:
         """A producer partition's commit, applied: its outputs' partial spans
         (D205). While a walk from empty is pending, each output this commit
         made opens a span at it; once none is, every open one closes at the
-        head, which is complete."""
+        head, which is complete. A producer with a re-keyed output (per-key
+        §17) keeps every commit pending until one leaves the partition whole
+        (`whole`): a batch may remove an output key that a later batch writes
+        again (a move split across batches), and its readers see its outputs
+        only whole (STA-13). What no commit closes, `settle` does once nothing
+        is owed and no task of the partition is under way."""
 
-        pending = (asset, partition) in self.walking()
+        pending = (asset, partition) in self.walking() or (not whole and self.rekeyed(asset))
         for name, head_before in before.items():
             key, head = (name, partition), self.axis_head(name, partition)
             spans = [list(s) for s in self.partial_spans.get(key, ())]
@@ -1400,6 +1415,13 @@ class Model:
             elif pending and head is not None and head != head_before:
                 spans.append([head, None])
             self._keep_spans(key, spans)
+
+    def rekeyed(self, asset: str) -> bool:
+        """Whether `asset` has an output keyed otherwise than its per-key input
+        (per-key §17)."""
+
+        inputs = (((self.manifest or {}).get("assets") or {}).get(asset) or {}).get("inputs") or {}
+        return any("rekeyed" in (spec.get("each") or {}) for spec in inputs.values())
 
     def walking(self) -> set[tuple[str, str]]:
         """The asset partitions with an input whose walk from empty has not
@@ -1465,6 +1487,14 @@ class Model:
         for id_ in self.core.outputs():
             if orjson.loads(id_)[0] in reset:
                 self.core.apply(Tracking.event_retire(id_))
+        # A re-keyed asset's links describe what its outputs hold: they outlive its edges'
+        # closes, and go with its outputs (per-key §17), its edges closed above.
+        for edge in self.core.links_edges():
+            asset = orjson.loads(edge)[0]
+            if asset not in assets or asset in producers:
+                self.core.apply(Tracking.event_retire(Tracking.links_output(edge)))
+                if self.core.output(Tracking.links_inverse_output(edge)) is not None:
+                    self.core.apply(Tracking.event_retire(Tracking.links_inverse_output(edge)))
 
     def edge(self, asset: str, partition: str, param: str) -> dict | None:
         """An incremental input's edge as the core holds it, with `read`:
@@ -1570,13 +1600,19 @@ def is_log(output: dict | None) -> bool:
     return bool(output) and bool(output.get("incremental")) and output.get("key") is None
 
 
-def axis(output: dict) -> str:
+def axis(manifest: dict, name: str) -> str:
     """An output's commit axis (D205's partial spans): a keyed output's or a
     log's core life, a single value's ref generations. An output that moves
-    from one to another starts over."""
+    from one to another starts over. So does a per-key asset's output whose
+    key column changes: its rows are of other keys, and what says which
+    input keys it holds is another record (its own keys, or its links,
+    per-key §17)."""
 
-    if output.get("key") is not None:
-        return "keyed"
+    output = manifest["outputs"][name]
+    if (key := output.get("key")) is not None:
+        entry = manifest["assets"].get(output.get("asset")) or {}
+        each = any(spec.get("each") is not None for spec in (entry.get("inputs") or {}).values())
+        return f"keyed by {key}" if each else "keyed"
     return "log" if is_log(output) else "value"
 
 

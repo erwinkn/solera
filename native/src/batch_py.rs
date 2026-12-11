@@ -96,6 +96,36 @@ impl PlannedKeys {
         })
     }
 
+    /// Keys a batch reads beside its plan, `{key: version}` (None: absent),
+    /// as if planned updated at those versions: what `observe` compares a
+    /// load of them with (a re-keyed batch's inputs outside its keys, §17).
+    #[staticmethod]
+    fn of(versions: &Bound<'_, PyDict>) -> PyResult<PlannedKeys> {
+        guard(|| {
+            let mut found: Vec<(Vec<u8>, Ver)> = Vec::with_capacity(versions.len());
+            for (k, v) in versions.iter() {
+                let k = k.cast::<PyString>()?.to_str()?.as_bytes().to_vec();
+                found.push((k, crate::tracking_py::owned(&v)?));
+            }
+            found.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            let mut keys = Arena::default();
+            let mut vs = Vec::with_capacity(found.len());
+            for (k, v) in found {
+                keys.push(&k);
+                vs.push(v);
+            }
+            let n = vs.len();
+            Ok(PlannedKeys {
+                inner: Arc::new(Planned {
+                    keys,
+                    classes: vec![Class::Updated as u8; n],
+                    versions: vs,
+                    loads: (0..n as u32).collect(),
+                }),
+            })
+        })
+    }
+
     /// No keys: an input whose walk is done.
     #[new]
     fn new() -> PlannedKeys {

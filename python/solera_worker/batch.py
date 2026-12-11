@@ -29,22 +29,22 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import functools
 import inspect
 import json
 import pickle
 import tempfile
 import time
+from array import array
 from base64 import b64decode, b64encode
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 
 import obstore
 from solera import errors, lifecycle
-from solera._native import PlannedKeys
+from solera._native import LinksResolver, PlannedKeys
 from solera.change_index import shared
 from solera.sdk import UNSET, Result
-from solera.stores import KeyedWrite, Patch, StoreError, WriteError, encode, frames, prepare_for
+from solera.stores import KeyedWrite, Patch, StoreError, WriteError, encode, frames, key_text, prepare_for
 
 CHANGES_INLINE = 64 << 10  # changed keys' bytes a result carries; past it, a file (N13)
 CHANGES_CHUNK = 64 << 10  # keys encoded at a time
@@ -163,6 +163,20 @@ async def changes(objects, spec: dict, name: str, o) -> dict:
     return entry
 
 
+async def links_entry(objects, spec: dict, param: str, delta: bytes, pulled: list) -> dict:
+    """A re-keyed batch's links delta as its result carries it (§17):
+    `delta` (base64), or `delta_path`, a file beside the attempt's control
+    file, when too big for the result (N13); and `pulled`, the engine's word
+    on each key it pulled in, a blob per round (base64)."""
+
+    entry = {"pulled": [b64encode(b).decode() for b in pulled]}
+    if len(delta) <= CHANGES_INLINE:
+        return {**entry, "delta": b64encode(delta).decode()}
+    path = f"{lifecycle.base(spec['run']['id'], spec['attempt'])}links-{param}"
+    await obstore.put_async(objects, path, delta)
+    return {**entry, "delta_path": path}
+
+
 def _encode(o, f) -> int:
     """Writes the changes' transport form to `f`: its header, then the
     blocks of each `CHANGES_CHUNK` changes in key order, upserts and
@@ -238,15 +252,21 @@ async def each(asset, project, ctx, args: dict, param: str, batch: dict, timelin
     stay owed, while the finished keys are stored and commit. What they
     become is the cancel's to say (`interrupt`). Not drained, it is None."""
 
+    if "rekeyed" in batch:
+        batch["state"] = state = Rekeyed(asset, project, ctx, args, param, batch)
+        timeline.add("computing")
+        value = await state.run(drain)
+        batch.update(state.ends)
+        timeline.add("computed")
+        return value
     loaded, versions = batch["loaded"], batch["versions"]
     decls = {o.name or asset.name: o for o in asset.outputs}
-    is_async = inspect.iscoroutinefunction(asset.fn)
     signature = inspect.signature(asset.fn)
     at_once = max(1, min(int(batch["concurrency"]), len(loaded)))
-    pool = None if is_async else ThreadPoolExecutor(max_workers=at_once)
-    loop, todo, outputs, durations = asyncio.get_running_loop(), iter(list(loaded)), {}, {}
+    calls = Calls(asset, at_once)
+    outputs, durations = {}, {}
     failed: dict[str, list] = {}  # key -> [kind, message, retry_after, retry_for]
-    abort: list[BaseException] = []
+    abort = calls.abort
 
     def split(key: str, value) -> dict:
         """One call's value per output: a bare value for a single output, or
@@ -275,46 +295,22 @@ async def each(asset, project, ctx, args: dict, param: str, batch: dict, timelin
             kwargs["ctx"] = ctx._for_key(key, versions.get(key))
         start = time.monotonic()
         try:
-            if is_async:
-                value = await asset.fn(**kwargs)
-            else:
-                value = await loop.run_in_executor(pool, functools.partial(asset.fn, **kwargs))
-                if inspect.isawaitable(value):
-                    value = await value
-            outputs[key] = split(key, value)
+            outputs[key] = split(key, await calls.invoke(kwargs))
         except asyncio.CancelledError:
             raise
         except Exception as error:
-            kind, timing = errors.classify(error, project.errors)
-            if kind == errors.ABORT:
-                abort.append(error)
+            if (found := calls.failure(error, project)) is None:
                 return
-            message = f"{type(error).__name__}: {error}"
-            failed[key] = [kind, message, timing.get("retry_after"), timing.get("retry_for")]
-            ctx._for_key(key, versions.get(key)).log(message, "error")
+            failed[key] = found
+            ctx._for_key(key, versions.get(key)).log(found[1], "error")
         finally:
             durations[key] = time.monotonic() - start
 
-    async def worker() -> None:
-        """Calls key after key: `concurrency` workers pulling from the batch,
-        never a task per key, until the keys run out or one aborts."""
-
-        for key in todo:
-            if abort:
-                return
-            await call(key)
-
     timeline.add("computing")
-    calls, stop = asyncio.gather(*(worker() for _ in range(at_once))), asyncio.ensure_future(drain.wait())
     try:
-        await asyncio.wait([calls, stop], return_when=asyncio.FIRST_COMPLETED)
+        await calls.run(list(loaded), call, drain)
     finally:
-        stop.cancel()
-        calls.cancel()  # drained: the calls in flight stop, as the keys never started do (KEY-2)
-        with contextlib.suppress(asyncio.CancelledError):
-            await calls
-        if pool is not None:
-            pool.shutdown(wait=False, cancel_futures=True)
+        calls.close()
     timeline.add("computed")
     if abort:
         raise abort[0]
@@ -362,6 +358,534 @@ async def each(asset, project, ctx, args: dict, param: str, batch: dict, timelin
     )
 
 
+class Rekeyed:
+    """A per-key batch whose outputs are keyed otherwise than its input
+    (docs/per-key-processing.md §17). Its rules are the core's
+    `LinksResolver`, deciding from keys alone; this runs the calls and loads
+    the values.
+
+    Round 1 calls each changed key alone: what a call returns of a re-keyed
+    output are the output keys it produced (its claims). The engine then says
+    who else claims the output keys the batch touches, and of each such
+    input outside the batch whether the partition holds it as upstream has
+    it at the batch's head (`batch["round"]`, `Tracking.links_round`). One it
+    holds otherwise is owed: it joins the batch, loaded at that version and
+    called alone in turn, until no owed input is reached. Each touched
+    output key is then computed from its inputs: removed with none, taken
+    from the one round-1 call that is its only input, else computed by one
+    more call given exactly its inputs (round 2), which reads the inputs
+    outside the batch at the version the partition holds. A key read
+    outside the plan, pulled in or read by round 2, at another version than
+    the engine named is held back, and its group with it: the partition
+    would record one version and its outputs hold another. The keys whose
+    failures name a batch key as their cause are brought along the same
+    way (`known` names those of the planned keys, the engine those of the
+    keys pulled in): the batch's commit changes their cause's record. An
+    output keyed like the input takes round 1's values, as `each` does.
+
+    The batch's keys sharing an output key form a group, which commits whole
+    or not at all. What the batch ends with goes back in `batch`:
+    `outcomes`, `keys`, `rows` and `interrupted` as `each` gives them, the
+    keys pulled in included; `held` (keys a hold left owed, which join what
+    the input held back); `links`, the links' delta
+    (`links::encode_delta`); `pulled`, the engine's word on each key pulled
+    in, for its commit to take them as the batch's (`Plan::amend`); and
+    `groups`, the output keys that share a group, for a store that writes a
+    group whole or not at all (`WriteContext.groups`); `loaded_more`, the
+    keys pulled in that were loaded otherwise than named, `[key, version]`,
+    for the batch's load report; and `read_outside`, the same of the inputs
+    outside the batch round 2 read, for a source's log (SRC-12). A store refusing an
+    output key refuses its group (`refuse`): the batch is settled again.
+
+    It holds what it reads of `batch`, never `batch` itself, and its ends go
+    to `ends` for the caller to put there: `batch` holds it (`state`), and a
+    cycle between them would keep every batch's values and state alive until
+    a full garbage collection."""
+
+    def __init__(self, asset, project, ctx, args: dict, param: str, batch: dict):
+        info = batch["rekeyed"]
+        self.asset, self.project, self.ctx, self.args, self.param = asset, project, ctx, args, param
+        self.round, self.load_more, self.exists = batch["round"], batch["load"], batch["exists"]
+        self.concurrency = int(batch["concurrency"])
+        self.several = bool(info.get("several"))
+        self.decls = {o.name or asset.name: o for o in asset.outputs}
+        self.rekeyed = [n for n in self.decls if n in set(info["outputs"])]
+        self.like = [n for n in self.decls if n not in set(self.rekeyed)]  # keyed like the input
+        self.stores = {
+            o["name"]: project.stores[o["store"]] for o in project.manifest["assets"][asset.name]["outputs"]
+        }
+        self.loaded = batch["loaded"]  # each changed key's value; the keys pulled in join it
+        self.removed = list(batch["removed"])  # the deleted keys; those pulled in join it
+        self.held_at_load = [k for k in batch.get("held_at_load") or () if k not in self.loaded]
+        self.versions = batch["versions"]  # the planned keys' versions, read lazily
+        self.head: dict[str, object] = {}  # the version the engine named of each key outside the plan
+        # The changed keys: the resolver names a round-1 call by its place.
+        self.order = [*self.loaded, *self.held_at_load]
+        self.planned = len(self.order)
+        self.resolver = LinksResolver(
+            self.several,
+            self.order,
+            self.removed,
+            b64decode(batch["links"]["known"]),
+            unchanged=batch.get("unchanged") or (),
+        )
+        # Keys taken as they are, served absent: deletions for this batch alone (SRC-4).
+        self.resolver.absent(batch.get("missed") or [])
+        self.absent: set = set()  # keys read outside the plan found absent: deletions of the batch
+        self.signature = inspect.signature(asset.fn)
+        # Each call's values per output; its claims went to the resolver as it ended.
+        self.first: dict[str, dict] = {}  # changed key -> values
+        self.second: dict[int, dict] = {}
+        self.plan: list = []
+        self.failed: dict[str, list] = {}  # changed key -> [kind, message, retry_after, retry_for]
+        self.failed_second: dict[int, list] = {}
+        self.seconds: dict[str, float] = {}
+        self.refused: dict[tuple[str, str], str] = {}  # (output, key) -> the store's message
+        self.pulled: list[bytes] = []  # the engine's word on the keys pulled in, a blob per round
+        self.loaded_more: list = []  # [key, version] of keys pulled in loaded otherwise than named
+        self.read_outside: list = []  # the same of the inputs outside the batch round 2 read
+        self.drained = False
+        self.planned_removed = list(self.removed)
+        self.ends: dict = {}  # what the batch ends with, for `batch`
+
+    def read(self, value) -> tuple[dict, dict]:
+        """A call's value per output (an output not returned: absent), and
+        the keys it holds of each re-keyed output it returned."""
+
+        if isinstance(value, Result):
+            if value.cursor is not UNSET:
+                raise errors.Failed("a per-key asset keeps no cursor: its input is its iteration")
+            if unknown := set(value.outputs) - set(self.decls):
+                raise errors.Failed(f"returned undeclared output {sorted(unknown)[0]!r}")
+            values = {k: v for k, v in value.outputs.items() if v is not None}
+        elif len(self.decls) == 1:
+            values = {next(iter(self.decls)): value} if value is not None else {}
+        else:
+            raise errors.Failed("a multi-output per-key asset returns Result(outputs={...})")
+        claims = {}
+        for name in self.rekeyed:
+            if (v := values.get(name)) is None:
+                continue
+            if isinstance(v, Patch):
+                raise errors.Failed(
+                    f"{name}: an output keyed otherwise than the input holds the keys its calls return; "
+                    "return its rows, not a Patch"
+                )
+            claims[name] = keys_of(self.stores[name], v, self.decls[name])
+        return values, claims
+
+    def version(self, key: str):
+        """An input's version: the batch's, or the one the engine named."""
+
+        return self.head[key] if key in self.head else self.versions.get(key)
+
+    def kwargs(self, inputs, values: dict) -> dict:
+        kwargs = dict(self.args)
+        kwargs[self.param] = {k: values[k] for k in inputs} if self.several else values[inputs[0]]
+        if "ctx" in self.signature.parameters:  # given several inputs, a call has no key of its own
+            one = None if self.several else inputs[0]
+            kwargs["ctx"] = self.ctx._for_key(one, self.version(one) if one is not None else None)
+        return kwargs
+
+    async def run(self, drain: asyncio.Event) -> Result:
+        runner = Calls(self.asset, max(1, min(self.concurrency, len(self.loaded) or 1)))
+        project, ctx = self.project, self.ctx
+
+        async def call_first(key: str) -> None:
+            start = time.monotonic()
+            try:
+                values, claims = await runner.invoke(self.kwargs((key,), self.loaded), then=self.read)
+                self.resolver.claim(key, claims)
+                self.first[key] = values
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                if (found := runner.failure(error, project)) is None:
+                    return
+                self.failed[key] = found
+                ctx._for_key(key, self.version(key)).log(found[1], "error")
+            finally:
+                self.seconds[key] = time.monotonic() - start
+
+        async def first(keys: list, held) -> None:
+            """Round 1 for `keys`, then their ends to the resolver."""
+
+            if not drain.is_set():
+                await runner.run(keys, call_first, drain)
+            if runner.abort:
+                raise runner.abort[0]
+            ended = {*self.first, *self.failed}
+            self.resolver.first(
+                [k for k in keys if k in self.failed], list(held), [k for k in keys if k not in ended]
+            )
+
+        try:
+            await first(list(self.loaded), self.held_at_load)
+            while True:
+                # The inputs outside the batch its output keys read: an owed one joins it, until
+                # none is.
+                while (asked := self.resolver.asked()) is not None:
+                    answer = await self.round(asked, list(self.resolver.pulled()))
+                    if answer is None:  # who claims what the batch touches is unknown: nothing is processed
+                        return self.hold_all()
+                    self.resolver.answer(answer["claimants"], answer["outside"])
+                    self.head.update(answer["versions"])
+                    if answer.get("pulled") is not None:
+                        self.pulled.append(answer["pulled"])
+                    pending = list(self.resolver.pending())
+                    self.order += pending
+                    self.removed = sorted(
+                        {*self.removed, *(k for k in self.resolver.pulled() if self.head.get(k) is None)}
+                    )
+                    values, held, absent = await self.load(pending, pulled=True)
+                    self.found_absent(absent)
+                    self.loaded.update(values)
+                    await first([k for k in pending if k in values], held)
+                self.plan = self.resolver.plan()
+                need = sorted({i for inputs, _ in self.plan for i in inputs if i not in self.loaded})
+                values, held, absent = await self.load(need)
+                if not absent:
+                    break
+                # Read outside the batch, found absent: deletions of the batch, which the engine
+                # pulls in at the next round; the second round is planned again.
+                self.found_absent(absent)
+            values = {**self.loaded, **values}
+            blocked = [i for i, (inputs, _) in enumerate(self.plan) if held & set(inputs)]
+
+            async def call_second(i: int) -> None:
+                inputs = self.plan[i][0]
+                try:
+                    found, claims = await runner.invoke(self.kwargs(inputs, values), then=self.read)
+                    self.resolver.claim_second(i, claims)
+                    self.second[i] = found
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    if (found := runner.failure(error, project)) is None:
+                        return
+                    self.failed_second[i] = found
+                    ctx.log(f"{', '.join(inputs)}: {found[1]}", "error")
+
+            if not drain.is_set():
+                todo = [i for i in range(len(self.plan)) if i not in set(blocked)]
+                await runner.run(todo, call_second, drain)
+            if runner.abort:
+                raise runner.abort[0]
+        finally:
+            runner.close()
+        self.drained = drain.is_set()
+        self.resolver.second(list(self.failed_second), blocked)
+        decided = self.settle()
+        return Result(outputs=self.writes(decided))
+
+    async def load(self, keys: list, pulled: bool = False) -> tuple[dict, set, set]:
+        """The values of `keys`, outside the plan, at the versions the engine
+        named, the keys held back (loaded at another version) and those
+        found absent. A deleted key needs none. What a key was found at,
+        where not as named, goes in the batch's report with its planned
+        keys' (`loaded_more`), the key being or becoming the batch's (pulled
+        in, or found absent: a deletion of the batch); a version another key
+        was found at goes where a source learns of it (`read_outside`,
+        SRC-12), an absence nowhere: the source's log is not the batch's."""
+
+        want = {k: self.head[k] for k in keys if self.head.get(k) is not None}
+        if not want:
+            return {}, set(), set()
+        values, held, absent, moved = await self.load_more(want)
+        for key, version in moved:
+            if pulled or key in absent:
+                self.loaded_more.append([key, version])
+            else:
+                self.read_outside.append([key, version])
+        return values, held, absent
+
+    def found_absent(self, keys: set) -> None:
+        """Keys read outside the plan and found absent: the batch takes each
+        in as a deletion for itself (the resolver's `absent`); upstream's log
+        is not told, so the key stays owed there and the next run loads it
+        again."""
+
+        if not keys:
+            return
+        self.absent |= keys
+        self.resolver.absent(sorted(keys))
+        self.removed = sorted({*self.removed, *keys})
+
+    def hold_all(self) -> Result:
+        """Every planned key of the batch left owed, nothing written."""
+
+        planned = self.order[: self.planned]
+        self.pulled = []
+        self.ends = dict(
+            outcomes=[],
+            keys={},
+            rows=[],
+            interrupted=None,
+            links=b"",
+            pulled=[],
+            groups={},
+            by={},
+            held=sorted({*planned, *self.planned_removed}),
+            loaded_more=[],
+            read_outside=[],
+        )
+        return Result(outputs={})
+
+    def failure(self, key: str, why: tuple, failed: dict) -> list:
+        """A failing key's outcome, `[kind, message, retry_after, retry_for]`;
+        `failed`, the decision's, for a key whose group another key failed."""
+
+        match why:
+            case ("blocked", output, x, by):
+                kind, message, after, within = self.failure(by, failed[by][1], failed)
+                return [kind, f"{output}: output key {x!r} is computed with {by}: {message}", after, within]
+            case ("call",):
+                return self.failed[key]
+            case ("conflict", output, x, inputs):
+                return [
+                    errors.FAILED,
+                    f"{output}: output key {x!r} is produced by {', '.join(inputs)}; a call takes one of "
+                    f"them: annotate {self.param!r} dict[str, T] to compute it from all",
+                    None,
+                    None,
+                ]
+            case ("computing", output, x, call):
+                kind, message, after, within = self.failed_second[call]
+                inputs = ", ".join(self.plan[call][0])
+                return [kind, f"{output}: output key {x!r}, computed from {inputs}: {message}", after, within]
+            case ("refused", output, x):
+                return [errors.FAILED, f"{output}: output key {x!r}: {self.refused[(output, x)]}", None, None]
+        raise errors.Failed(f"an outcome the batch cannot read: {why!r}")
+
+    def settle(self) -> dict:
+        """The batch's outcomes and links delta, into `batch`, from the
+        resolver's decision given what the store refused so far."""
+
+        decided = self.resolver.decide(list(self.refused))
+        failed = decided["failed"]
+        outcomes, rows, counts, interrupted, held = [], [], {}, {}, []
+        ends = [(key, failed.get(key) or ("ok", None)) for key in self.order if key not in self.absent]
+        ends += [(key, failed.get(key) or ("removed", None)) for key in self.removed]
+        for key, (kind, why) in sorted(ends):
+            if kind == "interrupted" and not self.drained:
+                kind = "held"  # never run, with no cancel to say why: owed
+            if kind == "held":
+                held.append(key)
+                continue
+            if kind == "interrupted":
+                interrupted[key] = self.seconds.get(key, 0.0)
+                continue
+            row = {"key": key, "generation": self.version(key), "error": None}
+            if kind == "failed":
+                found = self.failure(key, why, failed)
+                # A key of a group that did not commit, whose record is not its own failure,
+                # names the group's cause key: a batch that meets any of them brings the others
+                # along, and its failure goes moot with the cause's.
+                outcomes.append([key, *found, decided["by"].get(key)])
+                kind, row["error"] = found[0], found[1]
+            elif kind == "removed":
+                row["generation"] = None
+            counts[kind] = counts.get(kind, 0) + 1
+            rows.append({**row, "outcome": kind, "duration": round(self.seconds.get(key, 0.0), 6)})
+        self.ends = dict(
+            outcomes=outcomes,
+            keys=counts,
+            rows=rows,
+            interrupted=interrupted if self.drained else None,
+            held=held,
+            links=decided["links"],
+            pulled=list(self.pulled),
+            groups=decided["groups"],
+            by=decided["by"],
+            loaded_more=list(self.loaded_more),
+            read_outside=list(self.read_outside),
+        )
+        return decided
+
+    def writes(self, decided: dict) -> dict:
+        """Each output's write: a re-keyed output's keys from the calls the
+        resolver took them from; an output keyed like the input, round 1's
+        values by input key."""
+
+        outputs = {}
+        for name in self.rekeyed:
+            taken = decided["taken"].get(name)
+            gone = decided["removes"].get(name) or []
+            if taken is not None:
+                outputs[name] = Patch(self.taken(name, *taken), remove=gone)
+            elif gone and name in self.exists:
+                outputs[name] = Patch([], remove=gone)
+        # A key whose group does not succeed changes nothing (KEY-3).
+        failed = decided["failed"]
+        called = [k for k in sorted(self.first) if k not in failed]
+        for name in self.like:
+            group, gone = {}, {k for k in self.removed if k not in failed}
+            for key in called:
+                v = self.first[key].get(name)
+                if isinstance(v, Patch):
+                    if v.rows or [str(k) for k in v.remove] != [key]:
+                        raise errors.Failed(
+                            f"{name}: a per-key call removes its own key, Patch(None, remove=[ctx.key]), nothing else"
+                        )
+                    gone.add(key)
+                elif v is not None:
+                    group[key] = v
+            if group or (gone and name in self.exists):
+                outputs[name] = Patch(group, remove=sorted(gone - set(group)))
+        return outputs
+
+    def taken(self, name: str, whole: bytes, parts: list) -> object:
+        """Output `name`'s rows the resolver took (`LinksResolver.decide`):
+        the round-1 calls taken whole (`whole`, their places in `order`,
+        packed), then `parts`, `(call, keys or None for all)`, `call` a
+        round-1 call's place, or `-1 - i` round-2 call `i`."""
+
+        pieces = [(self.first[self.order[i]][name], None) for i in array("I", whole)]
+        for call, keys in parts:
+            values = self.first[self.order[call]] if call >= 0 else self.second[-1 - call]
+            pieces.append((values[name], None if keys is None else set(keys)))
+        return combine(pieces, self.decls[name])
+
+    async def refuse(self, o, refused: Mapping[str, str]) -> None:
+        """Output keys of `o`, the batch's only output, its store refused:
+        each with the rest of its group (`WriteContext.groups`), so none of a
+        refused group was written. Their groups fail; the batch is settled
+        again, and `o` loses their rows and removals."""
+
+        self.refused.update({(o.name, key): message for key, message in refused.items()})
+        self.settle()
+        rows = o.value.rows
+        if isinstance(rows, Mapping):
+            rows = {key: value for key, value in rows.items() if key not in refused}
+        else:
+            rows = combine([(rows, None)], o.output, drop=set(refused))
+        o.value = Patch(rows, remove=[key for key in o.value.remove if key not in refused])
+        await prepare(o)
+
+
+def keys_of(store, value, output) -> list[str]:
+    """The keys a call's write of a re-keyed output holds, a key once or
+    more (the resolver sorts them): read off plain rows directly, else as the
+    store reads the write (`prepare_for`)."""
+
+    if isinstance(value, list):
+        try:
+            return [key_text(row[output.key]) for row in value]
+        except (KeyError, TypeError):
+            pass  # not plain rows with the key column: the store says why
+    prepared = prepare_for(store, value, output)
+    found = []
+    for span in prepared.rows.spans(1 << 20):
+        found += span.keys()
+    return found
+
+
+def combine(pieces: list, output, drop: set | None = None):
+    """One write of `pieces`, `(value, keys to keep or None for all)`, less
+    the keys in `drop`: lists of rows joined, DataFrames or Arrow tables
+    taken whole concatenated, anything else as rows."""
+
+    if drop is None and all(keep is None for _, keep in pieces):
+        values = [v for v, _ in pieces]
+        if len(values) == 1:
+            return values[0]
+        if all(isinstance(v, list) for v in values):
+            return [row for v in values for row in v]
+        if all(frames.is_frame(v) for v in values):
+            import pandas as pd
+
+            return pd.concat(values, ignore_index=True)
+        if all(frames.is_table(v) for v in values):
+            import pyarrow as pa
+
+            return pa.concat_tables(values, promote_options="default")
+    rows = []
+    for value, keep in pieces:
+        found = value if isinstance(value, list) else frames.rows_of(value, output.name)
+        if keep is not None or drop:
+            found = [
+                row
+                for row in found
+                if (keep is None or key_text(row[output.key]) in keep)
+                and key_text(row[output.key]) not in (drop or ())
+            ]
+        rows += found
+    return rows
+
+
+class Calls:
+    """A per-key batch's calls of its asset: `at_once` at a time, awaited for
+    an `async` function and on as many threads for a plain one."""
+
+    def __init__(self, asset, at_once: int):
+        self.fn, self.at_once = asset.fn, at_once
+        self.is_async = inspect.iscoroutinefunction(asset.fn)
+        self.pool = None if self.is_async else ThreadPoolExecutor(max_workers=at_once)
+        self.abort: list[BaseException] = []
+
+    async def invoke(self, kwargs: dict, then=None):
+        """The function's value for `kwargs`, through `then` if given: on
+        the call's own thread for a plain function, so reading what it
+        returned costs no second dispatch."""
+
+        if self.is_async:
+            value = await self.fn(**kwargs)
+            return value if then is None else then(value)
+
+        def work():
+            value = self.fn(**kwargs)
+            if inspect.isawaitable(value):
+                return False, value
+            return True, value if then is None else then(value)
+
+        done, value = await asyncio.get_running_loop().run_in_executor(self.pool, work)
+        if not done:
+            value = await value
+            value = value if then is None else then(value)
+        return value
+
+    def failure(self, error: Exception, project) -> list | None:
+        """A call's error as a failing key's outcome, `[kind, message,
+        retry_after, retry_for]` (KEY-3); None for an `Abort`, which ends the
+        batch once the calls in flight end."""
+
+        kind, timing = errors.classify(error, project.errors)
+        if kind == errors.ABORT:
+            self.abort.append(error)
+            return None
+        return [kind, f"{type(error).__name__}: {error}", timing.get("retry_after"), timing.get("retry_for")]
+
+    async def run(self, items: list, call, drain: asyncio.Event) -> None:
+        """`call(item)` for each item: `at_once` workers pulling from the list,
+        never a task per item, until it runs out, one aborts, or `drain`
+        is set (KEY-9): then the calls in flight stop, as the items never
+        started do (KEY-2)."""
+
+        todo = iter(items)
+
+        async def worker() -> None:
+            for item in todo:
+                if self.abort:
+                    return
+                await call(item)
+
+        calls, stop = (
+            asyncio.gather(*(worker() for _ in range(self.at_once))),
+            asyncio.ensure_future(drain.wait()),
+        )
+        try:
+            await asyncio.wait([calls, stop], return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            stop.cancel()
+            calls.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await calls
+
+    def close(self) -> None:
+        if self.pool is not None:
+            self.pool.shutdown(wait=False, cancel_futures=True)
+
+
 def interrupt(batch: dict, kind: str) -> None:
     """The keys a drained batch left (`batch["interrupted"]`) become `kind`:
     `canceled` under a user's cancel, `timed_out` under a timeout (KEY-9).
@@ -371,7 +895,8 @@ def interrupt(batch: dict, kind: str) -> None:
     interrupted = batch["interrupted"]
     if not interrupted:
         return
-    batch["outcomes"] += [[key, kind, "", None, None] for key in interrupted]
+    by = batch.get("by") or {}  # a re-keyed batch's: the cause key of each key's group (§17)
+    batch["outcomes"] += [[key, kind, "", None, None, by.get(key)] for key in interrupted]
     batch["outcomes"].sort(key=lambda row: row[0])
     batch["keys"][kind] = len(interrupted)
     batch["rows"] += [
@@ -393,6 +918,11 @@ async def refuse(batch: dict, o, refused: Mapping[str, str]) -> None:
     what they had (KEY-3): the write the engine commits (`o`, read again)
     leaves them out, and so do the batch's counts and history rows."""
 
+    if "rekeyed" in batch:  # its outputs keyed otherwise: the batch is settled again (§17)
+        await batch["state"].refuse(o, refused)
+        batch.update(batch["state"].ends)
+        return
+    rows = {key: value for key, value in o.value.rows.items() if key not in refused}
     for key, message in refused.items():
         batch["outcomes"].append([key, errors.FAILED, message, None, None])
     batch["outcomes"].sort(key=lambda row: row[0])
@@ -402,7 +932,6 @@ async def refuse(batch: dict, o, refused: Mapping[str, str]) -> None:
     for row in batch["rows"]:
         if row["key"] in refused:
             row.update(outcome=errors.FAILED, error=refused[row["key"]])
-    rows = {key: value for key, value in o.value.rows.items() if key not in refused}
     o.value = Patch(rows, remove=o.value.remove)
     await prepare(o)
 

@@ -24,10 +24,11 @@ from solera.lifecycle import Cancel, Ended
 from solera.objects import Conflict, swap
 from solera.tasks import retrying
 
-from .model import output_id
+from .model import edge_id, output_id
 from .state import LostOwnership, Unavailable
-from .tracking import b64
+from .tracking import b64, unb64
 from .tracking import loaded as core_loaded
+from .tracking.commit import plan_of
 
 log = logging.getLogger(__name__)
 
@@ -250,6 +251,45 @@ class Attempts:
         task = self.m.task(self.m.attempts[attempt])
         prepared = self._launched(task, attempt)["prepared"]
         return {"held": await core_loaded.held(self.core, prepared, body["inputs"])}
+
+    async def attempt_links(self, attempt: str, body: dict) -> dict:
+        """A re-keyed batch's question as it goes (§17), `Tracking.links_round`:
+        who claims the output keys it touches, and what the engine says of
+        each claimant outside its keys and those it pulled in so far
+        (`pulled`), and of each key it brings along (`asked`, both): owed, it
+        joins the batch. `broken`: the engine's state contradicts itself,
+        and the batch fails on it. Bytes as base64 both ways."""
+
+        self._serving()
+        live = self._live(attempt)
+        await self._bind(attempt, live, body["worker_id"])
+        task = self.m.task(self.m.attempts[attempt])
+        prepared = self._launched(task, attempt)["prepared"]
+        edge = edge_id(task["asset"], task["partition"], body["input"])
+        # Each output's index says whether an output key exists: one of a single input has no
+        # entry in the inverse, and is found by a pass over the links.
+        names = [o["name"] for o in self.m.manifest["assets"][task["asset"]]["outputs"]]
+        outputs = [(name, output_id(name, task["partition"])) for name in names]
+        self.core.attach(
+            Tracking.links_output(edge), Tracking.links_inverse_output(edge), *(id_ for _, id_ in outputs)
+        )
+        plan = await plan_of(self.core, task, attempt, prepared)
+        found = await self.core.run(
+            self.core.tracking.links_round,
+            edge,
+            plan,
+            int(prepared["plans"][body["input"]]["core"]),
+            unb64(body["asked"]),
+            list(body.get("pulled") or ()),
+            outputs,
+        )
+        return {
+            "claimants": b64(found["claimants"]),
+            "outside": b64(found["outside"]),
+            "versions": found["versions"],
+            "pulled": None if found["pulled"] is None else b64(found["pulled"]),
+            "broken": found["broken"],
+        }
 
     async def attempt_finished(self, attempt: str, body: dict) -> None:
         self._serving()

@@ -29,6 +29,7 @@ fn reason(r: Reason) -> &'static str {
         Reason::Deviation => "deviation",
         Reason::KeyList => "key_list",
         Reason::Unsettled => "unsettled",
+        Reason::Pulled => "pulled",
     }
 }
 

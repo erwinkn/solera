@@ -180,16 +180,38 @@ pub struct InputPlan {
     /// The digest of the outcome records it read for its keys, held-back
     /// and moot keys (B6): the commit checks they did not move.
     pub records: u64,
+    /// Keys of `keys` a re-keyed batch pulled in after it was planned
+    /// ([`Plan::amend`], per-key §17), sorted. Never encoded: a plan is
+    /// amended at its commit.
+    pub pulled: Vec<Key>,
+    /// Those of `pulled` outside the plan's range, each with the digest of
+    /// its progress the pull read ([`Keyed::key_digest`]), sorted.
+    pub outside: Vec<(Key, u64)>,
 }
 
 impl InputPlan {
-    /// Keys by class: added, updated, removed, unchanged.
+    /// Keys by class: added, updated, removed, unchanged; of the keys
+    /// planned, those pulled in after left out.
     pub fn counts(&self) -> [u64; 4] {
         let mut n = [0; 4];
-        for c in &self.keys {
+        for c in self.planned() {
             n[c.class as usize - 1] += 1;
         }
         n
+    }
+
+    /// The keys it was planned with: those pulled in after left out.
+    pub fn planned(&self) -> impl Iterator<Item = &Cand> {
+        self.keys
+            .iter()
+            .filter(|c| self.pulled.binary_search(&c.key).is_err())
+    }
+
+    /// Whether `key` was pulled in outside the plan's range.
+    pub fn is_outside(&self, key: &[u8]) -> bool {
+        self.outside
+            .binary_search_by(|(k, _)| (**k).cmp(key))
+            .is_ok()
     }
 
     /// The keys the commit reads the records of: taken, held back, moot.
@@ -202,9 +224,13 @@ impl InputPlan {
             .chain(&self.waiting)
     }
 
-    /// A digest of the batch's input: lineage recomputes it (§7).
+    /// A digest of the batch's input as planned: lineage recomputes it (§7).
     pub fn digest(&self) -> u64 {
-        digest(&self.keys)
+        if self.pulled.is_empty() {
+            return digest(&self.keys);
+        }
+        let planned: Vec<Cand> = self.planned().cloned().collect();
+        digest(&planned)
     }
 }
 
@@ -932,6 +958,8 @@ pub async fn plan(view: &View, req: &Request, ixs: &dyn Indexes, hold: &dyn Hold
             waiting: found.skipped,
             expect: 0,
             records: 0,
+            pulled: vec![],
+            outside: vec![],
         });
         reads.push(found.read);
     }
@@ -1354,6 +1382,8 @@ impl Plan {
                 waiting,
                 expect,
                 records,
+                pulled: vec![],
+                outside: vec![],
             });
         }
         let mut logs = Vec::new();
@@ -1386,5 +1416,170 @@ impl Plan {
             logs,
             pass,
         })
+    }
+}
+
+/// Input keys a re-keyed batch pulled in (per-key §17): inputs outside the
+/// keys it was planned with, of output keys it computes, that the consumer
+/// holds at another version than upstream at the batch's head. Each is a
+/// key-list candidate at that head, with what its commit checks: the
+/// digest of its progress, and of its outcome record where it has one.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Pulled {
+    /// Sorted by key.
+    pub cands: Vec<Cand>,
+    pub progress: Vec<u64>,
+    pub records: Vec<Option<u64>>,
+}
+
+impl Pulled {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut t = CondTable::default();
+        let mut e = Enc::new();
+        e.uv(self.cands.len() as u64);
+        for ((c, p), r) in self.cands.iter().zip(&self.progress).zip(&self.records) {
+            e.bytes(&c.key);
+            e.u8(c.class as u8);
+            e.version(c.version.as_version());
+            c.held.encode(&mut e, &mut t);
+            e.uv(*p);
+            e.opt_u64(*r);
+        }
+        let mut out = Enc::new();
+        t.encode(&mut out);
+        out.buf.extend_from_slice(&e.buf);
+        out.buf
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Pulled> {
+        let mut d = Dec::new(bytes);
+        let conds = CondTable::decode(&mut d)?;
+        let mut p = Pulled::default();
+        for _ in 0..d.count()? {
+            let key: Key = d.bytes()?.into();
+            let class = Class::from_u8(d.u8()?)?;
+            let version = d.ver()?;
+            let held = Holding::decode(&mut d, &conds)?;
+            p.cands.push(Cand {
+                key,
+                class,
+                version,
+                held,
+            });
+            p.progress.push(d.uv()?);
+            p.records.push(d.opt_u64()?);
+        }
+        d.end()?;
+        if p.cands.windows(2).any(|w| w[0].key >= w[1].key) {
+            return format("pulled keys are sorted and distinct");
+        }
+        Ok(p)
+    }
+}
+
+/// What the engine says of keys a re-keyed batch's computations read outside
+/// its keys (per-key §17): `keys` (sorted, distinct) as the key-list planner
+/// takes them at the head and under the conditions of the plan's input
+/// `input`. Returns each key's candidate where the consumer holds it or
+/// upstream has it (unchanged: not owed, read at that version), and the owed
+/// ones as the batch pulls them in, with those of `force` whatever their
+/// class (keys a batch found absent where upstream lists them).
+pub async fn pull(
+    view: &View,
+    plan: &Plan,
+    input: usize,
+    keys: &[Key],
+    force: &std::collections::BTreeSet<Key>,
+    ixs: &dyn Indexes,
+) -> Result<(Vec<Cand>, Pulled)> {
+    if keys.windows(2).any(|w| w[0] >= w[1]) {
+        return invalid("the keys a batch pulls in are sorted and distinct");
+    }
+    let (Some(p), Some(v)) = (plan.inputs.get(input), view.inputs.first()) else {
+        return invalid("no such keyed input in the plan, or in the view");
+    };
+    if v.edge != p.edge || v.life != p.life {
+        return invalid("the view is not of the plan's edge, in its life");
+    }
+    if let Some(k) = keys
+        .iter()
+        .find(|k| p.keys.binary_search_by(|c| c.key.cmp(k)).is_ok())
+    {
+        return invalid(format!(
+            "{} is a key of the batch already",
+            String::from_utf8_lossy(k)
+        ));
+    }
+    let keyed = v.progress.keyed().expect("a keyed view");
+    let own = match &v.own {
+        Some((o, layers, head, _)) => Some((ixs.index(o)?, layers.as_slice(), *head)),
+        None => None,
+    };
+    let w = Walker {
+        ix: ixs.index(&v.output)?,
+        layers: &v.layers,
+        head: p.head,
+        now: &p.conditions,
+        keyed,
+        own,
+        all: false,
+        input: 0,
+        hold: &NoHold,
+        fails: v.failures.as_ref().map(|f| (ixs, f)),
+    };
+    let (cands, read) = listed_keys(&w, keys).await?;
+    let mut pulled = Pulled::default();
+    for c in cands
+        .iter()
+        .filter(|c| c.class != Class::Unchanged || force.contains(&c.key))
+    {
+        pulled.progress.push(keyed.key_digest(&c.key));
+        pulled.records.push(read.get(&c.key).copied());
+        pulled.cands.push(c.clone());
+    }
+    Ok((cands, pulled))
+}
+
+impl Plan {
+    /// Input `input` with the keys a re-keyed batch pulled in (per-key §17).
+    /// Each joins its keys, as if planned (one the worker held back is held
+    /// back as any key it took); one inside the range was held back by the
+    /// planner or left to its retry, and is no more. The outcome records the
+    /// commit checks are those of every key it takes.
+    pub fn amend(&mut self, input: usize, pulled: &Pulled) -> Result<()> {
+        let range = self.range.clone();
+        let Some(p) = self.inputs.get_mut(input) else {
+            return invalid("no such keyed input in the plan");
+        };
+        let touched: std::collections::BTreeSet<Key> = p.touched().cloned().collect();
+        for ((c, progress), record) in pulled
+            .cands
+            .iter()
+            .zip(&pulled.progress)
+            .zip(&pulled.records)
+        {
+            let at = match p.keys.binary_search_by(|x| x.key.cmp(&c.key)) {
+                Ok(_) => {
+                    return invalid(format!(
+                        "{} is pulled in twice, or was planned",
+                        String::from_utf8_lossy(&c.key)
+                    ))
+                }
+                Err(at) => at,
+            };
+            p.keys.insert(at, c.clone());
+            if !touched.contains(&c.key) {
+                p.records = p.records.wrapping_add(record.unwrap_or(0));
+            }
+            p.held_back.retain(|h| h.key != c.key);
+            p.waiting.retain(|k| *k != c.key);
+            if !range.contains(&c.key) {
+                let at = p.outside.partition_point(|(k, _)| *k < c.key);
+                p.outside.insert(at, (c.key.clone(), *progress));
+            }
+            let at = p.pulled.partition_point(|k| *k < c.key);
+            p.pulled.insert(at, c.key.clone());
+        }
+        Ok(())
     }
 }

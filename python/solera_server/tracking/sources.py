@@ -130,9 +130,75 @@ async def record_loads(engine, attempt: str, prepared: dict, result: dict) -> No
             or plan["output"] not in engine.manifest["sources"]
         ):
             continue
-        upsert = {k: v for k, v in (delivered.get(param) or {}).get("loaded") or () if v is not None}
+        # A re-keyed batch's inputs read outside it too (per-key §17): held back, not processed.
+        found = delivered.get(param) or {}
+        upsert = {
+            k: v for k, v in [*(found.get("loaded") or ()), *(found.get("outside") or ())] if v is not None
+        }
+        source = plan["output"]
+        found_absent = sorted(
+            {k for k, v in [*(found.get("loaded") or ()), *(found.get("outside") or ())] if v is None}
+        )
+        listed = await log_versions(engine, source, found_absent)
+        looks = engine.source_looks.get(source, 0)
+        for key in found_absent:  # remembered, as its log lists it now (SRC-5)
+            if key in listed and engine.absences.get((source, key), (None, None))[1] != listed[key]:
+                engine.absences[(source, key)] = (looks, listed[key])
+        # Served: no longer missing (a per-key batch says which keys it ended served).
+        served = {row["key"] for row in result.get("key_outcomes") or () if row.get("generation") is not None}
+        for key in set(upsert) | served:
+            forget(engine, source, key)
         if upsert:
             with contextlib.suppress(Conflict):
-                await engine.commit_source(
-                    plan["output"], upsert=upsert, by=f"load {attempt}", at=plan["head"]
+                await engine.commit_source(source, upsert=upsert, by=f"load {attempt}", at=plan["head"])
+
+
+def forget(engine, source: str, key: str) -> None:
+    """A source key served again, or changed by its log: no longer missing."""
+
+    engine.absences.pop((source, key), None)
+    found = engine.anomalies.get((source, ""))
+    if found is not None:
+        found.pop(key, None)
+        if not found:
+            del engine.anomalies[(source, "")]
+
+
+async def log_versions(engine, source: str, keys: list) -> dict:
+    """The versions `source`'s log lists now for `keys`, those it lists."""
+
+    found = engine.m.core_output(source, "")
+    if not keys or found is None:
+        return {}
+    engine.core.attach(output_id(source, ""))
+    rows, _ = await engine.core.run(engine.core.index.get, found["layers"], found["head"], keys)
+    return {row[0]: row[2] for row in rows if row[2] is not None}
+
+
+async def persistent_absences(engine, prepared: dict, result: dict) -> list[dict]:
+    """The source keys a batch found absent again, after an earlier load
+    found them absent (SRC-5) and the source's log looked since, still
+    listing them at the same version: no race, the source is wrong. Each as
+    an anomaly: `{output, partition, key, version, absent}`."""
+
+    out = []
+    delivered = result.get("delivered") or {}
+    for param, plan in (prepared.get("plans") or {}).items():
+        if (plan or {}).get("kind") != "core" or plan["output"] not in engine.manifest["sources"]:
+            continue
+        found = delivered.get(param) or {}
+        source = plan["output"]
+        absent = sorted(
+            {k for k, v in [*(found.get("loaded") or ()), *(found.get("outside") or ())] if v is None}
+        )
+        earlier = {k: engine.absences[(source, k)] for k in absent if (source, k) in engine.absences}
+        if not earlier:
+            continue
+        listed = await log_versions(engine, source, sorted(earlier))
+        looks = engine.source_looks.get(source, 0)
+        for key, (then, version) in sorted(earlier.items()):
+            if looks > then and listed.get(key) == version:
+                out.append(
+                    {"output": source, "partition": "", "key": key, "version": version, "absent": True}
                 )
+    return out

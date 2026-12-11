@@ -143,23 +143,34 @@ class Staleness:
         if page is not None:  # and the failing keys its retry clock has reached (STA-15)
             edge = edge_id(asset, partition, param)
             keys.update((key, list(own)) for key in await core_outcomes.due_keys(self.core, edge))
+        rekeyed = "rekeyed" in spec["each"]
+
+        async def held() -> list[str]:  # the input keys it holds: a re-keyed asset's links' (§17)
+            if rekeyed:
+                return await core_outcomes.held_keys(self.core, edge_id(asset, partition, param))
+            return await self._held_keys(output, partition)
+
         if self.definition_changed(asset, partition):
             for key in await self._held_keys(input.output, input.partition):
                 if taken(key):
                     keys.setdefault(key, [])
-            for key in await self._held_keys(output, partition):
+            for key in await held():
                 keys.setdefault(key, [])
         for i in inputs:
             for upstream in self._upstreams(planner, i):
                 if i.owner is None or not await self.stale_reasons(i.owner, upstream):
                     continue
-                if i.param == param and self._each_input(i.owner) is not None:
+                if i.param == param and (above := self._each_input(i.owner)) is not None:
                     why = {"kind": UPSTREAM, "input": i.param, "upstream_partition": upstream}
-                    for key in await self._each_keys(i.owner, upstream, memo):
+                    stale = list(await self._each_keys(i.owner, upstream, memo))
+                    if "rekeyed" in above[1]["each"]:  # its stale input keys stand for the keys they fed
+                        edge = edge_id(i.owner, upstream, above[0])
+                        stale = await core_outcomes.fed_keys(self.core, edge, stale, i.output)
+                    for key in stale:
                         if taken(key):
                             keys.setdefault(key, []).append(why)
                 else:  # a stale upstream every key depends on: partition-wide
-                    for key in await self._held_keys(output, partition):
+                    for key in await held():
                         keys.setdefault(key, [])
         memo[(asset, partition)] = keys
         return keys
