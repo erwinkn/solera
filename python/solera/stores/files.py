@@ -208,8 +208,10 @@ class FileStore:
 
         async for chunk in write.chunks():
             await self._many(put, await asyncio.to_thread(chunk.groups))
-        ref = self._ref(context, {"mode": "keyed", "path": base, "key": context.output.key})
-        return Written(ref, changed=write.changed())
+        handle = {"mode": "keyed", "path": base, "key": context.output.key}
+        if kinds := _kinds(write, prior):
+            handle["kinds"] = kinds
+        return Written(self._ref(context, handle), changed=write.changed())
 
     @staticmethod
     def key_name(base: str, key: str, generation: int) -> str:
@@ -303,10 +305,15 @@ class FileStore:
             inner = by_key_type(t)
             if handle.get("key") == KEYS:
                 value = content
-            elif inner is not MISSING:  # dict[str, T]: each key's group, as T
-                value = {k: frames.materialize(rows, inner) for k, rows in content.items()}
             else:
-                value = frames.materialize([row for rows in content.values() for row in rows], t)
+                rows = [row for group in content.values() for row in group]
+                asked = t if inner is MISSING else inner
+                typed = frames.is_frame_type(asked) or frames.is_table_type(asked)
+                kinds = frames.agreed(handle.get("kinds"), rows) if typed else None  # the rows decide
+                if inner is not MISSING:  # dict[str, T]: each key's group, as T
+                    value = frames.materialize_groups(content, inner, kinds)
+                else:
+                    value = frames.materialize(rows, t, kinds)
             return Read(value, selection.generations)
         value = await self._get(base)
         if value is MISSING:
@@ -465,6 +472,20 @@ def data_path() -> str | None:
 
     url = os.environ.get("SOLERA_DATA_URL") or ""
     return unquote(urlparse(url).path) if url.startswith("file://") else None
+
+
+def _kinds(write: KeyedWrite, prior: Ref | None) -> dict[str, str | None]:
+    """A keyed output's column kinds after a write (`frames.KINDS`), which
+    its rows, Python values, do not say of a column of nulls: the kinds a
+    DataFrame or Arrow write was read with (`Prepared.kinds`), over the
+    prior's for a patch, a kind never undone by a write that does not know
+    it."""
+
+    kinds = {} if write.reset or prior is None else dict((prior.handle or {}).get("kinds") or {})
+    for column, kind in (write.prepared.kinds or {}).items():
+        if kind is not None or column not in kinds:
+            kinds[column] = kind
+    return kinds
 
 
 def _generation(name: str) -> int:

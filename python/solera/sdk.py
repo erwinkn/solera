@@ -386,10 +386,18 @@ class Loaded:
     value, with the version it was served at — the source's own word (an
     etag, an `updated_at`). A keyed source may also serve one Arrow table,
     `Loaded(table, version=column)`: `version` then names the table's column
-    of versions. docs/stores.md, "Sources: how data is loaded"."""
+    of versions. `kinds`, when the loader knows its columns' types (a store
+    reading a table), are their kinds by name (`solera.stores.frames.KINDS`,
+    None for a type of no kind), as an output's load has them: a DataFrame
+    parameter then keeps the table's types, a column of NULLs too. They are
+    said once, on the whole answer: `Loaded(rows, version=…, kinds=…)`
+    unkeyed, `Loaded({key: Loaded(row, version=…)}, kinds=…)` keyed. A
+    function's kinds hold only where its rows agree; a name outside `KINDS`
+    fails the load. docs/stores.md, "Sources: how data is loaded"."""
 
     value: Any
     version: str | None = None
+    kinds: Mapping[str, str | None] | None = None
 
 
 def source(fn=None, *, key: str | None = None, version: str = "1"):

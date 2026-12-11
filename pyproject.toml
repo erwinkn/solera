@@ -11,7 +11,7 @@ requires-python = ">=3.12"
 license = "Apache-2.0"
 # `pip install solera` is the SDK and the worker; `solera[server]` adds the
 # engine, its API and run history. pandas and pyarrow are used when a value
-# is of their type, never required.
+# is of their type, never required; a DataFrame input needs both (pandas 2.3).
 dependencies = [
     "croniter>=6,<7",
     "httpx>=0.28,<1",
@@ -72,7 +72,7 @@ dev = [
     "ruff>=0.12,<1",
     "moto[server,s3]>=5,<6",
     "boto3>=1.36,<2",
-    "pandas>=2.2,<3",
+    "pandas>=2.3,<3",
     "psycopg[binary]>=3.2,<4",
     "pyarrow>=25,<26",
     "xxhash>=3,<4",

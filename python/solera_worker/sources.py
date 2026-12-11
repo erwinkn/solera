@@ -48,13 +48,15 @@ class SourceLoader:
         if inspect.isawaitable(answer):
             answer = await answer
         if self.source.key is None:
-            value = answer.value if isinstance(answer, Loaded) else answer
+            value, kinds = (answer.value, answer.kinds) if isinstance(answer, Loaded) else (answer, None)
             # Rows or an Arrow table become what the parameter asks, as a keyed answer's
             # do; any other value (bytes, a DataFrame the loader built) is handed over as it is.
             if (isinstance(value, list) or frames.is_table(value)) and (
                 frames.is_frame_type(t) or frames.is_table_type(t) or list in (t, typing.get_origin(t))
             ):
-                return frames.materialize(value, t)
+                return frames.materialize(
+                    value, t, self._kinds(kinds, value if isinstance(value, list) else [])
+                )
             return value
         inner = by_key_type(t)
         if isinstance(answer, Loaded) and frames.is_table(answer.value) and isinstance(answer.version, str):
@@ -65,10 +67,14 @@ class SourceLoader:
             except ValueError as e:
                 raise StoreError(f"source {self.source.name!r}: {e}") from None
             return frames.served(answer.value, take, answer.version, t if names is None else inner, names)
+        kinds = None
+        if isinstance(answer, Loaded) and isinstance(answer.value, Mapping):  # the kinds said once, outside
+            answer, kinds = answer.value, answer.kinds
         if not isinstance(answer, Mapping):
             raise StoreError(
                 f"source {self.source.name!r}: a keyed loader returns {{key: Loaded(row, version=…)}}, "
-                "or Loaded(table, version=column): an Arrow table and its version column's name"
+                "maybe in Loaded(…, kinds=…), or Loaded(table, version=column): an Arrow table and its "
+                "version column's name"
             )
         rows, bad = self.served.read(answer, keys, Loaded, grouped=inner is not MISSING)
         if bad is not None:
@@ -76,9 +82,27 @@ class SourceLoader:
                 f"source {self.source.name!r}: key {bad[0]!r} came without the version it was served at: "
                 "return Loaded(row, version=…)"
             )
+        kinds = self._kinds(
+            kinds, [r for g in rows.values() for r in g] if isinstance(rows, Mapping) else rows
+        )
         if inner is not MISSING:  # dict[str, T]: each key's group, as T
-            return {k: frames.materialize(group, inner) for k, group in rows.items()}
-        return frames.materialize(rows, t)
+            return frames.materialize_groups(rows, inner, kinds)
+        return frames.materialize(rows, t, kinds)
+
+    def _kinds(self, kinds, rows: list):
+        """A loader's column kinds (`Loaded.kinds`), each one of `frames.KINDS`
+        or None. A store's (its `serve`, reading a table) are its table's; a
+        function's hold only where its rows agree (`frames.agreed`), so a
+        wrong one changes no value."""
+
+        if kinds is None:
+            return None
+        if bad := [k for k in kinds.values() if k is not None and k not in frames.KINDS]:
+            raise StoreError(
+                f"source {self.source.name!r}: its kinds name {bad[0]!r}, which is not a kind: "
+                f"{', '.join(frames.KINDS)}, or None"
+            )
+        return kinds if self.source.loader is None else frames.agreed(kinds, rows)
 
 
 def reader(project, ref):

@@ -377,3 +377,94 @@ async def test_a_root_belongs_to_the_namespace_that_first_claims_it(tmp_path):
     }
     with pytest.raises(StoreError, match="belongs to namespace staging"):
         await FileStore(tmp_path / "data").claim("prod", "s3://acme/orchestrator")
+
+
+STR = pd.StringDtype(na_value=float("nan"))  # pandas 3's `str`; in pandas 2, dtype="str" is NumPy's
+
+
+def _typed_frame(ids) -> pd.DataFrame:
+    """A DataFrame of every kind with a value and a null, each beside a
+    column of nulls alone of its dtype (`none_…`), and JSON-like dicts."""
+
+    import datetime as dt
+
+    import pyarrow as pa
+
+    n = len(ids)
+    columns = {
+        "n": (pd.array([2] + [None] * (n - 1), dtype="Int64"), "Int64"),
+        "flag": (pd.array([True] + [None] * (n - 1), dtype="boolean"), "boolean"),
+        "x": ([1.5] + [None] * (n - 1), "float64"),
+        "s": (["a"] + [None] * (n - 1), STR),
+        "at": ([dt.datetime(2026, 1, 1, tzinfo=dt.UTC)] + [None] * (n - 1), "datetime64[us, UTC]"),
+        "day": ([dt.date(2026, 1, 1)] + [None] * (n - 1), pd.ArrowDtype(pa.date32())),
+    }
+    frame = {"id": pd.Series(ids, dtype=STR)}
+    for name, (values, dtype) in columns.items():
+        frame[name] = pd.Series(values, dtype=dtype)
+        frame[f"none_{name}"] = pd.Series([None] * n, dtype=dtype)
+    frame["doc"] = pd.Series([{"k": [1, "two"]}] + [None] * (n - 1), dtype=object)
+    return pd.DataFrame(frame)
+
+
+async def test_a_keyed_dataframe_is_read_back_with_its_dtypes_and_written_back_as_it_was(store):
+    """A keyed output keeps rows as Python values, which say nothing of a
+    column of nulls: the write's column kinds go with its ref. Read back,
+    every column has the dtype it was written with — an int with nulls
+    `Int64`, a column of nulls alone of its own type — and written back
+    unchanged it reads back the same. A patch of plain rows, which knows no
+    kinds, keeps them."""
+
+    out = Output("typed", key="id")
+    frame = _typed_frame(["a", "b"])
+    first = await store.store(frame, None, context(out, generation=1))
+    loaded = await store.load(first.ref, pd.DataFrame, Keys({"a": 1, "b": 1}))
+    pd.testing.assert_frame_equal(loaded, frame)
+    again = await store.store(loaded, first.ref, context(out, generation=2))
+    pd.testing.assert_frame_equal(await store.load(again.ref, pd.DataFrame, Keys({"a": 2, "b": 2})), frame)
+
+    patch = [{"id": "c", **dict.fromkeys(frame.columns.drop("id"))}]
+    patched = await store.store(Patch(patch), again.ref, context(out, generation=3))
+    keys = Keys({"a": 2, "b": 2, "c": 3})
+    both = await store.load(patched.ref, pd.DataFrame, keys)
+    assert both.dtypes.to_dict() == frame.dtypes.to_dict()
+    groups = await store.load(patched.ref, dict[str, pd.DataFrame], Keys({"c": 3}))
+    assert groups["c"].dtypes.to_dict() == frame.dtypes.to_dict()
+
+
+async def test_keyed_rows_read_as_a_dataframe_take_their_values_types(store):
+    """Plain rows say their types by their values: an int with nulls is
+    `Int64`, not float64; a column of nulls alone says no type."""
+
+    out = Output("rows", key="id")
+    rows = [{"id": "a", "n": 2, "none": None}, {"id": "b", "n": None, "none": None}]
+    written = await store.store(rows, None, context(out, generation=1))
+    assert "kinds" not in written.ref.handle
+    frame = await store.load(written.ref, pd.DataFrame, at(out, rows, 1))
+    assert frame.dtypes.astype(str).to_dict() == {"id": "str", "n": "Int64", "none": "object"}
+    assert frame["n"].tolist() == [2, pd.NA]
+
+
+async def test_a_kind_a_patch_made_stale_does_not_change_values(store):
+    """Written as floats, then patched with a frame of ints for another
+    key: the kinds say integer, the rows say floats and ints, so the values
+    decide — 2.5 is not read as 2."""
+
+    out = Output("stale", key="id")
+    first = await store.store(pd.DataFrame({"id": ["a"], "qty": [2.5]}), None, context(out, generation=1))
+    patched = await store.store(
+        Patch(pd.DataFrame({"id": ["b"], "qty": [3]})), first.ref, context(out, generation=2)
+    )
+    assert patched.ref.handle["kinds"]["qty"] == "integer"
+    frame = await store.load(patched.ref, pd.DataFrame, Keys({"a": 1, "b": 2}))
+    assert str(frame["qty"].dtype) == "float64" and frame["qty"].tolist() == [2.5, 3.0]
+
+
+async def test_a_uint64_frame_is_written_back(store):
+    out = Output("big", key="id")
+    frame = pd.DataFrame({"id": ["a", "b"], "u": pd.array([1, 2**63], dtype="uint64")})
+    first = await store.store(frame, None, context(out, generation=1))
+    loaded = await store.load(first.ref, pd.DataFrame, Keys({"a": 1, "b": 1}))
+    again = await store.store(loaded, first.ref, context(out, generation=2))
+    rows = await store.load(again.ref, list[dict], Keys({"a": 2, "b": 2}))
+    assert [r["u"] for r in rows] == [1, 2**63]

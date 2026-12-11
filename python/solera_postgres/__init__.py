@@ -326,9 +326,11 @@ class PostgresStore:
         rows: Callable[[], Iterable[dict]] | None = None,
         inferred: dict | None = None,
         kinds: Mapping[str, str | None] | None = None,
-    ) -> str:
-        """The user's table, made if missing. It runs after the version check
-        (`_begin`), from the catalog state `_begin` read under it, and
+    ) -> tuple[str, dict[str, str]]:
+        """The user's table, made if missing: where a write goes (the build,
+        during a full run, else the table) and its columns' types. It runs
+        after the version check (`_begin`), from the catalog state `_begin`
+        read under it, and
         changes the catalog only where that state says something is missing:
         `IF NOT EXISTS` DDL takes its lock even when the object exists, and
         would queue behind another partition's open write (probes P1, P1c).
@@ -384,7 +386,7 @@ class PostgresStore:
             # Grants are deployment sugar: a role this database lacks is never asked for.
             for role in state["ungranted"]:
                 cur.execute(f"GRANT SELECT ON {table} TO {_ident(role)}")
-        return build or table
+        return build or table, state["columns"]
 
     def _wanted(self, output: Output, table_name: str, state: dict) -> dict[str, str]:
         """The indexes the table must have, by name: the declared ones, one on
@@ -872,9 +874,9 @@ class PostgresStore:
 
         rows = frames.rows_of(write, output.name)
         kinds = frames.frame_kinds(write) if frames.is_frame(write) else None
-        target = self._ensure(cur, output, table, state, lambda: rows, kinds=kinds)
+        target, types = self._ensure(cur, output, table, state, lambda: rows, kinds=kinds)
         self._delete_slice(cur, target, slice_where)
-        self._insert(cur, output, target, rows, self._stamps(output, context))
+        self._insert(cur, output, target, types, rows, self._stamps(output, context))
 
     def _apply_commit(
         self, cur, output, write: Patch, context, table, state, slice_where, prior, commit_number
@@ -891,12 +893,12 @@ class PostgresStore:
         if not rows and (prior is not None or not (state["present"] or output.config.get("columns"))):
             return False  # nothing to write; with no table and no declared columns, no shape to make one
         rows = [{**row, SEQ_COLUMN: i} for i, row in enumerate(rows)]
-        target = self._ensure(cur, output, table, state, lambda: rows)
+        target, types = self._ensure(cur, output, table, state, lambda: rows)
         self._delete_slice(
             cur, target, slice_where if prior is None else {**slice_where, COMMIT_COLUMN: commit_number}
         )
         self._insert(
-            cur, output, target, rows, {**self._stamps(output, context), COMMIT_COLUMN: commit_number}
+            cur, output, target, types, rows, {**self._stamps(output, context), COMMIT_COLUMN: commit_number}
         )
         return True
 
@@ -917,24 +919,26 @@ class PostgresStore:
         back to it and left out whole. Returns its keys, each with the
         table's message."""
 
-        target = self._ensure(
+        target, types = self._ensure(
             cur, output, table, state, lambda: write.prepared.take(None), kinds=write.prepared.kinds
         )
         stamps = self._stamps(output, context)
         if write.reset:
             self._delete_slice(cur, target, slice_where)
         if apart:
-            return self._apply_groups(cur, output, write, context, target, slice_where, stamps)
+            return self._apply_groups(cur, output, write, context, target, types, slice_where, stamps)
         for chunk in write.iter_chunks():
             if not write.reset:
                 self._delete_keys(cur, output, target, slice_where, chunk.keys)
-            self._insert(cur, output, target, chunk.rows, stamps)
+            self._insert(cur, output, target, types, chunk.rows, stamps)
             self._check_keys(cur, output, target, slice_where, chunk.keys)
         if write.removes and not write.reset:
             self._delete_keys(cur, output, target, slice_where, sorted(write.removes))
         return {}
 
-    def _apply_groups(self, cur, output, write, context, target, slice_where, stamps) -> dict[str, str]:
+    def _apply_groups(
+        self, cur, output, write, context, target, types, slice_where, stamps
+    ) -> dict[str, str]:
         """A per-key batch's write a group at a time, each under a savepoint
         (`_apply_keyed`, `apart`). A removal no group names comes after, as
         a write's removals do. It gathers the whole batch's rows by group
@@ -965,7 +969,7 @@ class PostgresStore:
                 if keys and not write.reset:
                     self._delete_keys(cur, output, target, slice_where, keys)
                 for _, rows in written:
-                    self._insert(cur, output, target, rows, stamps)
+                    self._insert(cur, output, target, types, rows, stamps)
                 if keys:
                     self._check_keys(cur, output, target, slice_where, keys)
                 if gone:
@@ -1060,7 +1064,7 @@ class PostgresStore:
                 )
             }
             inferred = {name: _inferred(types.get(oid)) for name, oid in described}
-            table = self._ensure(cur, output, table, state, inferred=inferred)
+            table, _ = self._ensure(cur, output, table, state, inferred=inferred)
             self._delete_slice(cur, table, slice_where)
             selected = ", ".join(_ident(c) for c in columns)
             stamped = [*([partition_col] if partition_col else []), VERSION_COLUMN]
@@ -1250,7 +1254,9 @@ class PostgresStore:
         `table`, which may be qualified and may name `{partition}`. Keyed,
         each asked key's row at the version its `version_column` holds, read
         in one snapshot; unkeyed, every row, at the column's greatest value
-        (none without the column)."""
+        (none without the column). The answer carries the columns' kinds
+        (`Loaded(…, kinds=…)`), so a consumer gets the table's types, as from
+        an output's load."""
 
         return await asyncio.to_thread(self._serve, source, keys, ctx)
 
@@ -1273,11 +1279,13 @@ class PostgresStore:
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._connect() as conn, conn.cursor() as cur:
             conn.read_only = True
-            rows = cur.execute(f"SELECT * FROM {table}{where}", params).fetchall()
+            found = cur.execute(f"SELECT * FROM {table}{where}", params)
+            rows = found.fetchall()
+            kinds = {d.name: _kind(d) for d in found.description or ()}
         if source.key is None:
             newest = max((str(r[version]) for r in rows if r.get(version) is not None), default=None)
-            return Loaded(rows, version=newest if version else None)
-        return {str(r[source.key]): Loaded(r, version=str(r[version])) for r in rows}
+            return Loaded(rows, version=newest if version else None, kinds=kinds)
+        return Loaded({str(r[source.key]): Loaded(r, version=str(r[version])) for r in rows}, kinds=kinds)
 
     async def load(self, ref: Ref, t, selection: Keys | Commits | None) -> Any:
         return (await self.read(ref, t, selection)).value
@@ -1347,10 +1355,12 @@ class PostgresStore:
                 sql += " WHERE " + " AND ".join(clauses)
             found = cur.execute(sql, params)
             rows = found.fetchall()
-            columns = [d.name for d in found.description or () if d.name != VERSION_COLUMN]
+            internal = set()
             if handle.get("commit_number") is not None:
                 internal = {COMMIT_COLUMN, SEQ_COLUMN}
                 rows = [{k: v for k, v in r.items() if k not in internal} for r in rows]
+            internal.add(VERSION_COLUMN)  # taken off each row below
+            kinds = {d.name: _kind(d) for d in found.description or () if d.name not in internal}
         # Every row's version, taken off it: a key's rows share theirs (one write wrote them).
         keyed = bool(handle.get("key")) and handle.get("commit_number") is None
         versions: dict[str, Any] | None = {} if keyed else None
@@ -1369,8 +1379,8 @@ class PostgresStore:
             groups: dict[str, list] = {}
             for row in rows:
                 groups.setdefault(str(row[handle["key"]]), []).append(row)
-            return Read({k: frames.materialize(g, inner, columns) for k, g in groups.items()}, versions)
-        return Read(frames.materialize(rows, t), versions, newest)
+            return Read(frames.materialize_groups(groups, inner, kinds), versions)
+        return Read(frames.materialize(rows, t, kinds), versions, newest)
 
     # -- row helpers ----------------------------------------------------------
 
@@ -1383,9 +1393,16 @@ class PostgresStore:
         params = [where[k] for k in sorted(where)]
         cur.execute(f"DELETE FROM {table} WHERE {self._where_sql(where)}", params)
 
-    def _insert(self, cur, output, table, rows: list[dict], stamps: dict):
+    def _insert(self, cur, output, table, types: Mapping[str, str], rows: list[dict], stamps: dict):
         """Rows, by `COPY`: every column any row has, missing ones null, and
-        the `stamps` the store sets on every row."""
+        the `stamps` the store sets on every row. By the table's column types
+        (`types`): a dict, list, tuple or bool bound for a JSON column is
+        dumped as JSON (psycopg writes any other value as it always has: a
+        number, text that is JSON text, a `Jsonb`); a missing value
+        (`frames.is_missing`) is NULL, never the text `nan` — but a NaN bound
+        for a float column, where it is a value."""
+
+        from psycopg.types.json import Jsonb
 
         if not rows:
             return
@@ -1395,9 +1412,22 @@ class PostgresStore:
         columns = sorted({c for r in rows for c in r} - set(stamps))
         constant = list(stamps.values())
         names = ", ".join(_ident(c) for c in [*columns, *stamps])
+        json = {i for i, c in enumerate(columns) if types.get(c) in ("json", "jsonb")}
+        floats = {i for i, c in enumerate(columns) if types.get(c) in _NAN_TYPES}  # NaN is a value there
         with cur.copy(f"COPY {table} ({names}) FROM STDIN") as copy:
             for row in rows:
-                copy.write_row([row.get(c) for c in columns] + constant)
+                values = [row.get(c) for c in columns]
+                for i, value in enumerate(values):
+                    if value is None or type(value) in _PLAIN:
+                        continue
+                    if frames.is_missing(value) and not (i in floats and isinstance(value, float)):
+                        values[i] = None
+                    elif i in json and isinstance(value, dict | list | tuple | bool):
+                        values[i] = Jsonb(value)
+                try:
+                    copy.write_row(values + constant)
+                except TypeError as e:  # a JSON column's value json cannot dump: a date in a dict
+                    raise WriteError(f"{output.name}: {e}") from None
 
 
 # The column a table the write creates gives each kind.
@@ -1415,29 +1445,72 @@ _COLUMNS = {
     "bytes": "bytea",
 }
 
+# Values `_insert` writes as psycopg does, missing or JSON never: most of every row.
+_PLAIN = frozenset({str, int})
+# The columns a float NaN is written to as itself; anywhere else it is a missing value (`_insert`).
+_NAN_TYPES = ("double precision", "real", "numeric")
+
+
+# The kind of a column a load reads, by its type's name: of every type psycopg gives a kind's
+# values for. A column of nulls says no more than this.
+_KINDS = {
+    "bool": "boolean",
+    "int2": "integer",
+    "int4": "integer",
+    "int8": "integer",
+    "float4": "float",
+    "float8": "float",
+    "numeric": "decimal",
+    "text": "text",
+    "varchar": "text",
+    "bpchar": "text",
+    "name": "text",
+    "timestamptz": "instant",
+    "timestamp": "timestamp",
+    "date": "date",
+    "time": "time",
+    "interval": "interval",
+    "bytea": "bytes",
+}
+
+
+def _kind(column) -> str | None:
+    """A result column's kind, from its type (a domain's is its base type's);
+    None for a type of no kind: JSON, an array, an enum, `timetz`, any type
+    psycopg does not know by name, and a `numeric` of no declared scale,
+    whose values each have their own."""
+
+    import psycopg
+
+    oid = column.type_code
+    info = psycopg.postgres.types.get(oid)  # an array's OID finds its element's type: not its kind
+    kind = _KINDS.get(info.name) if info is not None and info.oid == oid else None
+    return None if kind == "decimal" and column.scale is None else kind
+
 
 def _column_types(name: str, rows: Iterable[dict], declared: dict) -> dict[str, str]:
     """The columns a table the write creates gets for the undeclared ones:
-    each from the kind of every value not null it holds. Two kinds in one
-    column, or none at all (only nulls), want a declaration."""
+    each from the one kind every value it holds has, a missing one (None,
+    pandas' NA, a NaN) counting for none (`frames.column_kind`). Two kinds
+    in one column, or none at all (only missing values), want a
+    declaration."""
 
-    kinds: dict[str, set] = {}
+    values: dict[str, list] = {}
     for row in rows:
         for column, value in row.items():
-            if column in declared:
-                continue
-            found = kinds.setdefault(column, set())
-            if value is not None:
-                found.add(frames.kind_of(value))
+            if column not in declared:
+                values.setdefault(column, []).append(value)
     columns = {}
-    for column, found in kinds.items():
-        if len(found) != 1 or None in found:
-            what = "only nulls" if not found else " and ".join(sorted(k or "untyped" for k in found))
+    for column, found in values.items():
+        kind = frames.column_kind(found)
+        if kind is None:
+            kinds = frames.value_kinds(found)
+            what = "only nulls" if not kinds else " and ".join(sorted(k or "untyped" for k in kinds))
             raise WriteError(
                 f"{name}: column {column!r} holds {what}: declare its type, "
                 f"Output(..., columns={{{column!r}: ...}})"
             )
-        columns[column] = _COLUMNS[found.pop()]
+        columns[column] = _COLUMNS[kind]
     return columns
 
 
