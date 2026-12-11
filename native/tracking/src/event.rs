@@ -42,7 +42,14 @@ fn on<'a>(kind: &'static str, id: &'a [u8]) -> Touch<'a> {
 /// B3 closes, resets or renames the edge ([crate::outcomes::follow]).
 fn outcome_state(edge: &[u8]) -> impl Iterator<Item = Touch<'_>> {
     std::iter::once(on("outcomes", edge)).chain(
-        [outcomes::FAILURES, outcomes::DUE, outcomes::PASS].map(|k| {
+        [
+            outcomes::FAILURES,
+            outcomes::DUE,
+            outcomes::PASS,
+            outcomes::LINKS,
+            outcomes::INVERSE,
+        ]
+        .map(|k| {
             (
                 "output",
                 Cow::Owned(outcomes::output_id(k, edge).into_vec()),

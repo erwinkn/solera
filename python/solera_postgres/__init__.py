@@ -911,11 +911,11 @@ class PostgresStore:
         that ended without a commit writes, even nothing, so the late writer
         is locked out (D196, rule 3; docs/versions.md §5).
 
-        `apart`: a key at a time, each under a savepoint, and a key whose
-        rows the table refuses is rolled back to it and left out. Returns
-        those keys, each with the table's message."""
-
-        import psycopg
+        `apart`: a group at a time (`context.groups`; a key it does not name
+        is a group of its own), each under a savepoint: its keys' rows, and
+        the removals it names. A group the table refuses any of is rolled
+        back to it and left out whole. Returns its keys, each with the
+        table's message."""
 
         target = self._ensure(
             cur, output, table, state, lambda: write.prepared.take(None), kinds=write.prepared.kinds
@@ -923,23 +923,59 @@ class PostgresStore:
         stamps = self._stamps(output, context)
         if write.reset:
             self._delete_slice(cur, target, slice_where)
-        refused = {}
+        if apart:
+            return self._apply_groups(cur, output, write, context, target, slice_where, stamps)
         for chunk in write.iter_chunks():
-            for keys, rows in [([k], g) for k, g in chunk.groups()] if apart else [(chunk.keys, chunk.rows)]:
-                if apart:
-                    cur.execute("SAVEPOINT solera_key")
-                try:
-                    if not write.reset:
-                        self._delete_keys(cur, output, target, slice_where, keys)
-                    self._insert(cur, output, target, rows, stamps)
-                    self._check_keys(cur, output, target, slice_where, keys)
-                except (psycopg.DataError, psycopg.IntegrityError) as error:
-                    if not apart:
-                        raise
-                    cur.execute("ROLLBACK TO SAVEPOINT solera_key")
-                    refused[keys[0]] = f"{type(error).__name__}: {error}"
+            if not write.reset:
+                self._delete_keys(cur, output, target, slice_where, chunk.keys)
+            self._insert(cur, output, target, chunk.rows, stamps)
+            self._check_keys(cur, output, target, slice_where, chunk.keys)
         if write.removes and not write.reset:
             self._delete_keys(cur, output, target, slice_where, sorted(write.removes))
+        return {}
+
+    def _apply_groups(self, cur, output, write, context, target, slice_where, stamps) -> dict[str, str]:
+        """A per-key batch's write a group at a time, each under a savepoint
+        (`_apply_keyed`, `apart`). A removal no group names comes after, as
+        a write's removals do. It gathers the whole batch's rows by group
+        before writing, where a plain write streams a chunk at a time: a
+        group's rows may sit in any chunk. Its memory follows the batch (a
+        batch of 10,000 keys holds their rows once)."""
+
+        import psycopg
+
+        groups = context.groups or {}
+        by: dict[tuple, tuple[list, list]] = {}
+        for chunk in write.iter_chunks():
+            for key, rows in chunk.groups():
+                by.setdefault(("g", groups[key]) if key in groups else ("k", key), ([], []))[0].append(
+                    (key, rows)
+                )
+        alone = []
+        for key in sorted(write.removes) if not write.reset else ():
+            if key in groups:
+                by.setdefault(("g", groups[key]), ([], []))[1].append(key)
+            else:
+                alone.append(key)
+        refused = {}
+        for written, gone in by.values():
+            keys = [key for key, _ in written]
+            cur.execute("SAVEPOINT solera_key")
+            try:
+                if keys and not write.reset:
+                    self._delete_keys(cur, output, target, slice_where, keys)
+                for _, rows in written:
+                    self._insert(cur, output, target, rows, stamps)
+                if keys:
+                    self._check_keys(cur, output, target, slice_where, keys)
+                if gone:
+                    self._delete_keys(cur, output, target, slice_where, gone)
+            except (psycopg.DataError, psycopg.IntegrityError) as error:
+                cur.execute("ROLLBACK TO SAVEPOINT solera_key")
+                message = f"{type(error).__name__}: {error}"
+                refused.update(dict.fromkeys([*keys, *gone], message))
+        if alone:
+            self._delete_keys(cur, output, target, slice_where, alone)
         return refused
 
     def _check_keys(self, cur, output, table, slice_where, keys: list[str]) -> None:

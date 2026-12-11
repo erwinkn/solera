@@ -410,7 +410,14 @@ nothing. Served at the version already processed: nothing.
 **SRC-5. A key the source lost without a commit is processed as absent; its return is delivered.**
 `feed` commits k1@3; before `items` reads it the outside loses k1:
 `items` processes k1 as absent. `feed` restores k1@3: `items` is owed k1
-(added). A commit that removes k1 owes nothing more.
+(added). A commit that removes k1 owes nothing more. <!-- pending sign-off -->
+A first absence is a race: the outside may have lost k1 before `feed`'s
+log looked. For an asset with a re-keyed output (KEY-14), whose readers
+wait while it owes a key (STA-13): once `feed`'s log has looked again and
+still lists k1@3, a load that finds k1 absent again fails its run, naming
+`feed`, k1 and 3. The source is wrong, and an alarm says so, giving it as
+why readers wait.
+<!-- end pending -->
 
 **SRC-6. A keyed source loaded as data must be able to say what it served.**
 No loader, and a store that cannot serve it (no `version_column`, no
@@ -543,6 +550,54 @@ for by hand, with no definition change, makes every key due again (through
 a rebuild counter on each input); canceled midway, the next run resumes
 where it stopped instead of starting over.
 
+**KEY-14. A per-key asset's output can be keyed otherwise than its input; each output key records the inputs it came from.**
+`bet_tables` reads files keyed by path and writes `bet_params` keyed by
+`file_id`: `run 12.csv` returns rows for `01AB`, recorded as `01AB ← run
+12.csv`. Moved to `old/run 12.csv` in one upstream commit: `01AB` is
+written again and recorded under the new path, and the old path's removal
+removes nothing. Downstream sees one update of `01AB`, however many
+batches the run takes (STA-13). <!-- pending sign-off --> Changing an
+output's key column or store rebuilds the whole asset (all its outputs).
+<!-- end pending -->
+
+**KEY-15. An output key is computed from every input key that produced it.**
+`a` returns S1 and S9, `b` returns S9: S1 is `a`'s, and S9 is computed by
+one call given `a` and `b`, the same whether they ran in one batch or
+two. `a` changes: it is called, and S9 is computed again from `a` and
+`b`. <!-- pending sign-off --> An output key is never computed from an
+input version the partition has not processed. S9 ← a, b, and both have
+changed. Whichever the run reaches first, the other is processed in the
+same batch, so S9 is computed once, from the new `a` and the new `b`. A run
+asked to process only `a` processes `b` too. <!-- end pending --> S9's data
+moves from `a` to `c`: afterwards S9 is `c`'s alone. `b`
+is deleted: S9 is computed from `a` alone; an output key no input key
+produces any more is removed, with no call. The outputs are always what a
+fresh run over the current inputs would produce.
+
+**KEY-16. Several input keys reach one call only through a `dict` parameter.**
+`titrations(files: dict[str, list[dict]])`: `run-17.csv` and `run-17.pdf`
+each return `run-17`, and `run-17` is computed by one call given both. An
+asset whose parameter takes one value fails both input keys when they
+produce the same output key, with a message naming it and them. A failing
+call changes nothing: its input key keeps what it produced (KEY-3).
+
+<!-- pending sign-off -->
+**KEY-17. Input keys that share an output key succeed or fail together.**
+`a` returns S1 and S9, `b` returns S9, `c` returns S3, and all three
+change. `b`'s call fails: `a` fails with it and keeps S1 and S9 as they
+were, its message `samples: output key 'S9' is computed with b: …` and its
+class `b`'s; `c` writes S3. If instead the table refuses S9, `a` and `b`
+fail with the table's message, and S1 is not written either. S1 waits too
+because the partition records one version per input key: `a` is processed
+whole or not at all, and S1 at `a`'s new version beside S9 at `a`'s old one
+would be a state no fresh run produces. When `b`'s
+failure goes or changes, `a`'s goes with it: `b` goes back to the version
+the partition holds, and the next run processes `a`; `b` changes upstream,
+and the run that processes `b` processes `a` with it, whether `b` then
+succeeds or fails again (`a` then names `b`'s new failure, never the old).
+Whichever key of the group a batch meets, a retry or a change of `a`
+alone, it processes the group together.
+
 ## STA — staleness, completeness and statuses
 
 **STA-1. A partition's status is one of six.**
@@ -618,7 +673,19 @@ of theirs waits, saying `upstream incomplete` (RUN-4), and starts once
 flight when the full run began holds back every key it loaded at another
 version than it planned; those keys stay owed. A full run canceled or
 failed midway raises an alarm, and its readers wait until a run of the
-producer completes it.
+producer completes it. <!-- pending sign-off --> Readers of an asset with
+a re-keyed output (KEY-14) wait the same way for every run of it, not only
+a full one: `bet_tables` takes `run 12.csv` → `old/run 12.csv` one key a
+batch, the old path first, so its first batch removes `01AB` and its
+second writes it again. A reader of `bet_params` waits until the run
+completes, then sees one update of `01AB`. They wait until the asset is
+whole again: the last batch of a run leaves nothing owed (a key list that
+takes the rest does), or nothing is owed any more (upstream went back). A
+key upstream moved behind the walk, or one held back, keeps them waiting
+for the next run. A run canceled, failed or paused midway raises the same
+alarm, which names a key still owed. The wait holds readers in Solera: a program reading
+`bet_params`'s table directly can see `01AB` removed and written again
+across batches, as it can see a full run's batches. <!-- end pending -->
 
 **STA-14. No false alarms: a partition is stale only if something is due; changes that cancel out start nothing.**
 `feed`'s k1 goes v1 → v2 → v1: `items` is stale while k1 is at v2 and
@@ -886,7 +953,13 @@ by the engine's own stop count for nothing.
 died before committing: the engine raises an alarm naming `items`, k2 and
 A; `tally`'s k2 is not due until `items` has redone it; `items`' log
 never records version 6. A version of an attempt still live is not an
-anomaly: the key settles when that attempt commits.
+anomaly: the key settles when that attempt commits. <!-- pending sign-off -->
+The same holds for a key a re-keyed batch reads outside its plan (KEY-15):
+`parse` computes S9 from k1 and k2 of `items`, k1 changes, and `parse`
+reads k2@6 in place: the alarm names `items`, k2 and A, k1's group is held
+back and k1 stays owed. If the run committed something before, `parse`'s
+readers wait (STA-13), and the alarm that says so names the anomaly.
+<!-- end pending -->
 
 **ENG-18. An asset never builds on a dead write to its own output.**
 `tally` on Postgres holds 4; attempt A reads 4, writes 5 and dies before

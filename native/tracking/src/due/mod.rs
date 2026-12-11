@@ -364,6 +364,8 @@ pub async fn plan(
         waiting: vec![],
         expect: read_digest(keyed, false, &range),
         records: 0,
+        pulled: vec![],
+        outside: vec![],
     };
     let mut input = input;
     input.records = input

@@ -7,7 +7,7 @@
 //! synchronous. Keys are `str`; versions `int`, `str` or None, as in the
 //! change index's bindings.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
 use pyo3::create_exception;
@@ -47,7 +47,7 @@ pub(crate) fn err(e: tr::Error) -> PyErr {
     }
 }
 
-fn owned(v: &Bound<'_, PyAny>) -> PyResult<Ver> {
+pub(crate) fn owned(v: &Bound<'_, PyAny>) -> PyResult<Ver> {
     Ok(match Owned::of(v)? {
         Owned::Absent => Ver::Absent,
         Owned::Int(n) => Ver::Int(n),
@@ -378,6 +378,35 @@ impl Tracking {
         }
     }
 
+    /// An output as the state holds it (empty when it has none), and the
+    /// indexes.
+    fn output_of(&self, id: &tr::Id) -> (tr::Output, Arc<Attached>) {
+        let out = self
+            .state
+            .read()
+            .unwrap()
+            .outputs
+            .get(id)
+            .cloned()
+            .unwrap_or_default();
+        (out, self.indexes.read().unwrap().clone())
+    }
+
+    /// The edge's links record: its id, the output as the state holds it,
+    /// and the indexes.
+    fn links_of(&self, edge: &[u8]) -> (tr::Id, tr::Output, Arc<Attached>) {
+        let id = tr::outcomes::output_id(tr::outcomes::LINKS, edge);
+        let (out, ixs) = self.output_of(&id);
+        (id, out, ixs)
+    }
+
+    /// The edge's inverse record, as `links_of`.
+    fn inverse_of(&self, edge: &[u8]) -> (tr::Id, tr::Output, Arc<Attached>) {
+        let id = tr::outcomes::output_id(tr::outcomes::INVERSE, edge);
+        let (out, ixs) = self.output_of(&id);
+        (id, out, ixs)
+    }
+
     fn view(&self, req: &Request) -> PyResult<(tr::plan::View, Arc<Attached>)> {
         let view = self.state.read().unwrap().view(req).map_err(err)?;
         Ok((view, self.indexes.read().unwrap().clone()))
@@ -409,7 +438,11 @@ impl Tracking {
 
     /// Applies one journaled event, whole or not at all.
     fn apply(&self, event: &[u8]) -> PyResult<()> {
-        guard(|| self.state.write().unwrap().apply(event).map_err(err))
+        guard(|| {
+            let mut state = self.state.write().unwrap();
+            state.apply(event).map_err(err)?;
+            Ok(())
+        })
     }
 
     /// Whether `apply` would take the event, applying nothing. Refused with
@@ -468,6 +501,20 @@ impl Tracking {
             .iter()
             .filter(|(_, e)| empty(e))
             .map(|(id, _)| PyBytes::new(py, id))
+            .collect()
+    }
+
+    /// §17: the edges whose links the state holds, open or not: the links
+    /// outlive an edge's close, and go with the asset's outputs.
+    fn links_edges<'py>(&self, py: Python<'py>) -> Vec<Bound<'py, PyBytes>> {
+        let state = self.state.read().unwrap();
+        state
+            .outputs
+            .keys()
+            .filter_map(|id| match &id[..] {
+                [0, tr::outcomes::LINKS, edge @ ..] => Some(PyBytes::new(py, edge)),
+                _ => None,
+            })
             .collect()
     }
 
@@ -975,7 +1022,11 @@ impl Tracking {
     /// when the edge must catch up first (`outcome_catch_up`), and with
     /// `UnsettledError` when its progress or records moved since the batch
     /// was planned (a catch-up dropped a failure it took): it is planned again.
-    #[pyo3(signature = (plan, reports, producer=Vec::new(), output_commit=None, outcomes=None))]
+    ///
+    /// `pulled`: the keys a re-keyed batch pulled in (per-key §17, the
+    /// `pulled` of each `links_round`), which join its per-key input's keys
+    /// (`Plan::amend`) before anything is built.
+    #[pyo3(signature = (plan, reports, producer=Vec::new(), output_commit=None, outcomes=None, pulled=Vec::new()))]
     fn progress_ops<'py>(
         &self,
         py: Python<'py>,
@@ -984,6 +1035,7 @@ impl Tracking {
         producer: Vec<u8>,
         output_commit: Option<u64>,
         outcomes: Option<&Bound<'py, PyDict>>,
+        pulled: Vec<Vec<u8>>,
     ) -> PyResult<Bound<'py, PyTuple>> {
         guard(|| {
             let mut rs = vec![];
@@ -1012,7 +1064,17 @@ impl Tracking {
             let ixs = self.indexes.read().unwrap().clone();
             let (event, records, held_back, after) = py
                 .detach(|| {
-                    let plan = Plan::decode(plan)?;
+                    let mut plan = Plan::decode(plan)?;
+                    if !pulled.is_empty() {
+                        let Some(o) = &outcomes else {
+                            return Err(tr::Error::Invalid(
+                                "keys pulled in belong to a per-key batch's outcomes".into(),
+                            ));
+                        };
+                        for b in &pulled {
+                            plan.amend(o.input, &tr::plan::Pulled::decode(b)?)?;
+                        }
+                    }
                     let (mut ops, view) = {
                         let state = self.state.read().unwrap();
                         let view = match &outcomes {
@@ -1024,10 +1086,14 @@ impl Tracking {
                                     ));
                                 };
                                 // A catch-up sets points where it drops a failure: a per-key
-                                // edge's progress moves under a batch that took the key.
+                                // edge's progress moves under a batch that took the key, in its
+                                // range or pulled in outside it (§17).
                                 let moved = state.edges.get(&p.edge).and_then(|e| {
                                     let k = e.progress.keyed()?;
-                                    Some(read_digest(k, plan.reset, &plan.range) != p.expect)
+                                    Some(
+                                        read_digest(k, plan.reset, &plan.range) != p.expect
+                                            || p.outside.iter().any(|(key, d)| k.key_digest(key) != *d),
+                                    )
                                 });
                                 if moved == Some(true) {
                                     return Ok(Err(Refused::Replan(
@@ -1291,6 +1357,240 @@ impl Tracking {
             id(tr::outcomes::DUE),
             id(tr::outcomes::PASS),
         )
+    }
+
+    /// §17: the id of a re-keyed per-key edge's links record, the core's own,
+    /// attached to the change index like any output.
+    #[staticmethod]
+    fn links_output<'py>(py: Python<'py>, edge: &[u8]) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, &tr::outcomes::output_id(tr::outcomes::LINKS, edge))
+    }
+
+    /// §17: the id of a re-keyed per-key edge's inverse record (its links
+    /// read backwards), written with the links and attached as they are.
+    #[staticmethod]
+    fn links_inverse_output<'py>(py: Python<'py>, edge: &[u8]) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, &tr::outcomes::output_id(tr::outcomes::INVERSE, edge))
+    }
+
+    /// §17: what a re-keyed batch needs of its links before it calls
+    /// anything (`tr::links::Known`, encoded): what its input keys `keys`
+    /// fed, and the keys outside them it brings along.
+    fn links_known<'py>(
+        &self,
+        py: Python<'py>,
+        edge: Vec<u8>,
+        keys: Vec<String>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        guard(|| {
+            let (id, out, ixs) = self.links_of(&edge);
+            let fid = tr::outcomes::output_id(tr::outcomes::FAILURES, &edge);
+            let (fout, _) = self.output_of(&fid);
+            let known = py
+                .detach(|| {
+                    let ks = sorted_keys(&keys);
+                    rt().block_on(tr::links::Known::read(
+                        ixs.as_ref(),
+                        (&id, &out),
+                        (&fid, &fout),
+                        &ks,
+                    ))
+                })
+                .map_err(err)?;
+            Ok(PyBytes::new(py, &known.encode()))
+        })
+    }
+
+    /// §17: one round of a re-keyed batch's questions (`links::round`), for
+    /// its keyed input `input` of `plan`: who claims the output keys asked,
+    /// and what the engine says of each input key outside the batch (the
+    /// plan's keys and `pulled`, those it pulled in so far) that they or the
+    /// question's keys to bring along name: owed, it joins the batch. Returns
+    /// `{"claimants": bytes, "outside": bytes (links::encode_outside),
+    /// "versions": {key: version}, "pulled": bytes (plan::Pulled) or None,
+    /// "broken": str or None}`: `versions` the version each outside key is
+    /// read at, upstream's at the plan's head (None: deleted); `broken` the
+    /// engine's state contradicting itself, the batch's to fail on.
+    /// `outputs`: the id of each re-keyed output by name, whose index says
+    /// whether an output key exists (a key of one input has no entry in the
+    /// inverse, and is found by one pass over the links).
+    #[pyo3(signature = (edge, plan, input, asked, pulled, outputs=Vec::new()))]
+    #[allow(clippy::too_many_arguments)]
+    fn links_round<'py>(
+        &self,
+        py: Python<'py>,
+        edge: Vec<u8>,
+        plan: &[u8],
+        input: usize,
+        asked: &[u8],
+        pulled: Vec<String>,
+        outputs: Vec<(String, Vec<u8>)>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        guard(|| {
+            let plan = Plan::decode(plan).map_err(err)?;
+            let Some(p) = plan.inputs.get(input) else {
+                return Err(PyValueError::new_err("no such keyed input in the plan"));
+            };
+            if p.edge[..] != edge[..] {
+                return Err(PyValueError::new_err("the plan's input reads another edge"));
+            }
+            let (iid, iout, ixs) = self.inverse_of(&edge);
+            let (lid, lout, _) = self.links_of(&edge);
+            let fid = tr::outcomes::output_id(tr::outcomes::FAILURES, &edge);
+            let (fout, _) = self.output_of(&fid);
+            let req = Request {
+                mode: tr::plan::Mode::Incremental,
+                reset: false,
+                after: None,
+                limit: 1,
+                inputs: vec![InputRequest {
+                    edge: p.edge.clone(),
+                    conditions: p.conditions.clone(),
+                    own: p.own.as_ref().map(|o| o.output.clone()),
+                }],
+                logs: vec![],
+            };
+            let view = self.state.read().unwrap().view(&req).map_err(err)?;
+            let pulled: std::collections::BTreeSet<Key> =
+                pulled.into_iter().map(|k| k.into_bytes().into()).collect();
+            let outputs: BTreeMap<Key, (tr::Id, tr::Output)> = outputs
+                .into_iter()
+                .map(|(name, id)| {
+                    let id: tr::Id = id.into();
+                    let (out, _) = self.output_of(&id);
+                    (name.into_bytes().into(), (id, out))
+                })
+                .collect();
+            let round = py
+                .detach(|| {
+                    let records = tr::links::Records {
+                        links: (&lid, &lout),
+                        inverse: (&iid, &iout),
+                    };
+                    rt().block_on(tr::links::round(
+                        ixs.as_ref(),
+                        &view,
+                        &plan,
+                        input,
+                        records,
+                        (&fid, &fout),
+                        &outputs,
+                        asked,
+                        &pulled,
+                    ))
+                })
+                .map_err(err)?;
+            let versions = PyDict::new(py);
+            for (k, v) in &round.versions {
+                versions.set_item(key(py, k), version(py, v.as_version())?)?;
+            }
+            let d = PyDict::new(py);
+            d.set_item("claimants", PyBytes::new(py, &round.claimants))?;
+            d.set_item(
+                "outside",
+                PyBytes::new(py, &tr::links::encode_outside(&round.verdicts)),
+            )?;
+            d.set_item("versions", versions)?;
+            if round.pulled.cands.is_empty() {
+                d.set_item("pulled", py.None())?;
+            } else {
+                d.set_item("pulled", PyBytes::new(py, &round.pulled.encode()))?;
+            }
+            d.set_item("broken", round.broken)?;
+            Ok(d)
+        })
+    }
+
+    /// §17: the output keys the input keys `keys` feed, per output name, as
+    /// one sorted list each: what a re-keyed partition's input keys stand
+    /// for downstream.
+    fn links_fed<'py>(
+        &self,
+        py: Python<'py>,
+        edge: Vec<u8>,
+        keys: Vec<String>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        guard(|| {
+            let (id, out, ixs) = self.links_of(&edge);
+            let fed = py
+                .detach(|| {
+                    let ks = sorted_keys(&keys);
+                    let mut per: BTreeMap<Key, std::collections::BTreeSet<Key>> = BTreeMap::new();
+                    for lists in rt()
+                        .block_on(tr::links::forward(ixs.as_ref(), &id, &out, &ks))?
+                        .into_values()
+                    {
+                        for (name, l) in lists {
+                            per.entry(name).or_default().extend(l);
+                        }
+                    }
+                    Ok(per)
+                })
+                .map_err(err)?;
+            let d = PyDict::new(py);
+            for (name, ks) in &fed {
+                d.set_item(
+                    key(py, name),
+                    PyList::new(py, ks.iter().map(|k| key(py, k)))?,
+                )?;
+            }
+            Ok(d)
+        })
+    }
+
+    /// §17: builds and writes the next commits of a re-keyed edge's links
+    /// and inverse from a batch's delta (`links::encode_delta`: each input
+    /// key's new lists), the inverse's layer at `inverse_path`. The event that
+    /// installs both (`{"event", "commit"}`, the links' commit), or None when
+    /// no entry changes. Its check refuses it if either moved meanwhile.
+    #[pyo3(signature = (edge, delta, *, path, inverse_path, time_ms=0, producer=Vec::new()))]
+    fn links_commit<'py>(
+        &self,
+        py: Python<'py>,
+        edge: Vec<u8>,
+        delta: &[u8],
+        path: String,
+        inverse_path: String,
+        time_ms: u64,
+        producer: Vec<u8>,
+    ) -> PyResult<Option<Bound<'py, PyDict>>> {
+        guard(|| {
+            let (id, out, ixs) = self.links_of(&edge);
+            let (iid, iout, _) = self.inverse_of(&edge);
+            let built = py
+                .detach(|| {
+                    let spec = |path| tr::commit::Spec {
+                        version: 0,
+                        time_ms,
+                        producer: &producer,
+                        path,
+                        mode: tr::commit::Mode::Patch,
+                        ends_full_run: false,
+                        collect: 0,
+                    };
+                    let records = tr::links::Records {
+                        links: (&id, &out),
+                        inverse: (&iid, &iout),
+                    };
+                    rt().block_on(tr::links::commit(
+                        ixs.as_ref(),
+                        records,
+                        delta,
+                        spec(&path),
+                        spec(&inverse_path),
+                    ))
+                })
+                .map_err(err)?;
+            let Some((links, inverse)) = built else {
+                return Ok(None);
+            };
+            let mut parts = vec![Part::OutputCommit(links.part.clone())];
+            parts.extend(inverse.map(|i| Part::OutputCommit(i.part)));
+            let d = PyDict::new(py);
+            d.set_item("event", PyBytes::new(py, &Event::of(parts).encode()))?;
+            d.set_item("commit", links.part.layer.hi)?;
+            Ok(Some(d))
+        })
     }
 
     /// B6: the event that drops a per-key edge's failures gone moot since it
@@ -1613,6 +1913,14 @@ impl OutcomesIn {
                     message: message.unwrap_or_default().into_bytes().into(),
                     retry_after: r.get_item(3)?.extract()?,
                     retry_for: r.get_item(4)?.extract()?,
+                    // A re-keyed batch's key failed by its group: the key whose failure it is.
+                    by: match r.len()? > 5 {
+                        true => r
+                            .get_item(5)?
+                            .extract::<Option<String>>()?
+                            .map(|k| k.into_bytes().into()),
+                        false => None,
+                    },
                 },
             ));
         }
@@ -1703,6 +2011,13 @@ impl OutcomesIn {
     }
 }
 
+fn sorted_keys(keys: &[String]) -> Vec<&[u8]> {
+    let mut sorted: Vec<&[u8]> = keys.iter().map(|k| k.as_bytes()).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    sorted
+}
+
 fn one_input(
     edge: Vec<u8>,
     conditions: &Bound<'_, PyAny>,
@@ -1768,6 +2083,7 @@ fn outcome_transition<'py>(
         message: message.into(),
         retry_after,
         retry_for,
+        by: None,
     };
     let prior = prior.map(stored_of);
     let Some(s) = tr::outcomes::transition(prior.as_ref(), fresh, &r, now, deploy, forced, retries)

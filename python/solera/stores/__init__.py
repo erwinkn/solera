@@ -135,6 +135,11 @@ class WriteContext:
     # A per-key asset's batch of one output: each key's rows are its own call's, so a store may
     # leave out a key whose rows the table refuses and write the others (`Written.refused`).
     each: bool = False
+    # With `each`, the keys that must be written together, each mapped to its group's number:
+    # a re-keyed output's keys computed from inputs they share (per-key §17). A store that leaves
+    # out a refused key leaves out its whole group, writes and removals, and reports every key
+    # of it refused. A key not named is a group of its own. None: every key is its own.
+    groups: Mapping[str, int] | None = None
 
 
 Version = int | str

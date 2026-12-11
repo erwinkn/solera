@@ -306,7 +306,7 @@ export type Diagnostics = {
   last_error: string | null
   /** The latest code that did not load, on a reload or a new server's start: this server runs the code before it. */
   load_error: { at: number; error: string } | null
-  incomplete_full_runs: { output: string; partition: string; asset: string }[]
+  incomplete_outputs: { output: string; partition: string; asset: string; owed: string | null; paused?: boolean }[]
   anomalies: Record<string, unknown>[]
   skipped_history_rows: unknown[]
   stuck_cleanups: { output: string; partition: string; id: string }[]

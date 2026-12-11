@@ -16,6 +16,7 @@ import asyncio
 import contextlib
 import copy
 import dataclasses
+import functools
 import importlib
 import importlib.util
 import inspect
@@ -28,6 +29,7 @@ import sys
 import time
 import traceback
 import typing
+from base64 import b64decode, b64encode
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -149,6 +151,12 @@ class OwesFullRun(Exception):
 
 class Aborted(Exception):
     """The engine took the attempt's gate first: it may write nothing."""
+
+
+class EngineError(Exception):
+    """The engine answered that its own state contradicts itself (an
+    invariant failed). The attempt fails and commits nothing; no key's
+    outcome blames the asset."""
 
 
 MAX_EVENTS = 1_000  # per attempt: past this, marks and lazy loads are not recorded
@@ -424,7 +432,8 @@ async def _resolve_inputs(spec, project, asset, keys_io, timeline, observed: Obs
             ch = pin["batch"]
             reset = bool(ch.get("reset"))
             planned = core.planned(spec, pin)
-            if "each" in pin:  # a per-key asset: its keys' values by key, one call each (`batch.each`)
+            several = bool((pin.get("each") or {}).get("rekeyed", {}).get("several"))
+            if "each" in pin and not several:  # a per-key asset: its keys' values by key (`batch.each`)
                 t = dict[str, t]
             served, read = getattr(store, "served", None), None
             if served is None and callable(getattr(store, "read", None)):
@@ -463,6 +472,15 @@ async def _resolve_inputs(spec, project, asset, keys_io, timeline, observed: Obs
                     "removed": list(classes.keys("removed")),
                     "concurrency": pin["each"]["concurrency"],
                 }
+                if "rekeyed" in pin["each"]:  # its outputs keyed otherwise: what it fed (§17)
+                    each["rekeyed"] = pin["each"]["rekeyed"]
+                    each["unchanged"] = list(classes.keys("unchanged"))  # taken as they are: no record
+                    if gone := {k for k, v in loaded if v is None}:  # served absent: deletions for the batch
+                        planned_as = planned.observe()[0]
+                        each["missed"] = sorted(gone & set(planned_as.keys("unchanged")))  # owed nothing
+                    each["links"] = pin.get("links") or {}
+                    each["held_at_load"] = list(held)
+                    each["load"] = functools.partial(_load_more, observed, store, ref, t, ask, param)
             if not reset:  # keys held back are no reason to skip the producer: its batch is just smaller
                 nothing.append(len(planned) > 0 and not classes.any() and not held)
             timeline.add("loaded", param, _rows(args[param]))
@@ -478,6 +496,41 @@ async def _resolve_inputs(spec, project, asset, keys_io, timeline, observed: Obs
     # anything: nothing to call the producer with; its observations commit.
     delivered["*nothing"] = bool(nothing) and all(nothing)
     return args, batch, delivered, each
+
+
+async def _load_more(
+    observed: Observed, store, ref, t, ask, param: str, versions: dict
+) -> tuple[dict, set, set, list]:
+    """Input keys a re-keyed batch reads beside the keys it was planned with
+    (§17), the keys it pulled in and those its second calls read, at the
+    versions the engine named (`versions`, key -> version), compared as the
+    batch's own keys are (`PlannedKeys.observe`): their values, the keys
+    held back (served at another version: the partition records the version
+    the engine named of a key outside the plan, so an output computed from
+    another would hold data of a version the partition does not), the keys
+    found absent (served absent, or not at all: the batch takes them in as
+    deletions, as it does a key of its plan served absent, SRC-4), and what
+    was found otherwise than named, `[key, version]` (None: absent). A table
+    read in place is asked about as the batch's own keys are (`core.hold`):
+    a version or an absence nothing explains (a dead writer's) raises an
+    anomaly (ENG-17), and such an absence is held back, not a deletion."""
+
+    named = core.PlannedKeys.of(versions)
+    read = None
+    if getattr(store, "served", None) is None and callable(getattr(store, "read", None)):
+        found = await store.read(ref, t, Keys(versions))
+        values, read = dict(found.value), found.versions
+    else:
+        values = dict(await observed.load(store, ref, t, Keys(versions)))
+    _, moved = named.observe(getattr(store, "served", None), read)
+    unexplained = set(await core.hold(ask, param, moved)) if read is not None and moved else set()
+    absent = {key for key, v in moved if v is None} | (set(versions) - set(values))
+    absent -= unexplained  # a row a dead writer took away: held back, as below
+    held = ({key for key, v in moved if v is not None} | unexplained) - absent
+    moved = [[key, None] if key in absent else [key, v] for key, v in moved] + [
+        [key, None] for key in sorted(absent - {key for key, _ in moved})
+    ]
+    return {k: v for k, v in values.items() if k not in held | absent}, held, absent, moved
 
 
 async def _own(store, ref, t, index: dict | None):
@@ -676,7 +729,8 @@ async def _store_outputs(
                 entries[name].update(await core.changes(objects, spec, name, o))
             continue
         if each is not None and len(decls) == 1:
-            context = dataclasses.replace(context, each=True)
+            # A re-keyed output's keys sharing a group are written whole or not at all (§17).
+            context = dataclasses.replace(context, each=True, groups=(each.get("groups") or {}).get(name))
         written = await writes.call(store.store(o.write or o.value, o.prior, context))
         if written.refused:
             await core.refuse(each, o, written.refused)
@@ -1165,6 +1219,38 @@ async def _execute(
         args, batch, delivered, each = await _resolve_inputs(
             spec, project, asset, keys_io, timeline, observed, ask
         )
+        if each is not None and "rekeyed" in each:
+            param = each["param"]  # not `each`, which holds this: a cycle keeps a batch alive
+
+            async def round_(asked: bytes, pulled: list) -> dict | None:
+                """The engine's word on the output keys a re-keyed batch
+                touches and the inputs they read outside it (§17,
+                `Tracking.links_round`); None when it cannot be reached."""
+
+                if shipper.channel is None:
+                    return None
+                body = {
+                    "worker_id": shipper.worker_id,
+                    "input": param,
+                    "asked": b64encode(asked).decode(),
+                    "pulled": pulled,
+                }
+                try:
+                    answer = await shipper.channel.links(body)
+                except Ended:
+                    raise
+                except Exception:
+                    return None
+                if answer.get("broken"):  # the engine's state contradicts itself: not the asset's failure
+                    raise EngineError(answer["broken"])
+                return {
+                    "claimants": b64decode(answer["claimants"]),
+                    "outside": b64decode(answer["outside"]),
+                    "versions": answer["versions"],
+                    "pulled": None if answer.get("pulled") is None else b64decode(answer["pulled"]),
+                }
+
+            each["round"] = round_
         nothing = delivered.pop("*nothing", False)
         ctx = Ctx(spec, asset, project, objects, batch, shipper, timeline, keys_io, observed)
         signature = inspect.signature(asset.fn)
@@ -1186,6 +1272,13 @@ async def _execute(
                 value = await core.each(
                     asset, project, ctx, args, each["param"], each, timeline, control["drain"]
                 )
+                found = delivered[each["param"]]
+                if each.get("held"):  # keys a re-keyed batch's second calls could not trust: owed (§17)
+                    found["held"] = sorted({*(found.get("held") or ()), *each["held"]})
+                if each.get("loaded_more"):  # what it loaded of the keys it pulled in, as of its own (§17)
+                    found["loaded"] = [*found.get("loaded", ()), *each["loaded_more"]]
+                if each.get("read_outside"):  # and of the inputs outside it: a source's log learns it
+                    found["outside"] = list(each["read_outside"])
             else:
                 timeline.add("computing")
                 value = asset.fn(**args)
@@ -1205,6 +1298,7 @@ async def _execute(
             timeline,
             worker_id,
             shipper.channel,
+            # Not the run's last write if it held keys back (§17).
             final=not any(isinstance(d, dict) and d.get("held") for d in delivered.values()),
             each=each,
         )
@@ -1223,6 +1317,12 @@ async def _execute(
             result["key_outcomes"] = each["rows"]
             if each["outcomes"]:  # its keys that did not succeed, for the engine to record
                 result["outcomes"] = {each["param"]: each["outcomes"]}
+            if each.get("links") or each.get("pulled"):  # its outputs keyed otherwise (§17)
+                result["links"] = {
+                    each["param"]: await core.links_entry(
+                        objects, spec, each["param"], each.get("links") or b"", each.get("pulled") or []
+                    )
+                }
         if read := observed.report():
             result["read"] = read
         if cursor is not UNSET:
@@ -1232,6 +1332,8 @@ async def _execute(
         return None
     except _Stop:
         raise
+    except EngineError as error:  # the engine's own state is wrong: no key is the asset's to fail
+        return _failed(error, False)
     except OwesFullRun as error:  # planned again, as a full run: no try spent
         return {"status": "replan", "restart": True, "error": str(error), "moved": [asset.name, ""]}
     except StoreError as error:

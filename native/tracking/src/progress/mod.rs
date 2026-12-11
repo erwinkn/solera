@@ -429,6 +429,10 @@ pub enum Reason {
     /// no planned version. The consumer keeps what it held. Unlike
     /// `HeldBack`, the key was in the batch's plan.
     Unsettled = 5,
+    /// A re-keyed batch pulled the key in, outside its range: an output key
+    /// it computed reads it, and the consumer held it at another version
+    /// than upstream's (per-key §17).
+    Pulled = 6,
 }
 
 impl Reason {
@@ -439,6 +443,7 @@ impl Reason {
             3 => Reason::Deviation,
             4 => Reason::KeyList,
             5 => Reason::Unsettled,
+            6 => Reason::Pulled,
             _ => return format(format!("reason {b}")),
         })
     }
@@ -767,6 +772,20 @@ impl Keyed {
     /// What a key decodes to, when its piece is not `At` (no index read needed).
     pub fn point(&self, k: &[u8]) -> Option<&Point> {
         self.points.get(k)
+    }
+
+    /// A digest of what the progress says of one key: its piece's value and
+    /// its point. A commit that read it refuses to apply once it moved.
+    pub fn key_digest(&self, k: &[u8]) -> u64 {
+        let mut t = CondTable::default();
+        let mut body = Enc::new();
+        self.value_of(k).encode(&mut body, &mut t);
+        let point = self.point(k).map(|p| (Key::from(k), p.clone()));
+        encode_points(&mut body, &mut t, point.iter().map(|(k, p)| (k, p)));
+        let mut e = Enc::new();
+        t.encode(&mut e);
+        e.buf.extend_from_slice(&body.buf);
+        xxh3_64(&e.buf)
     }
 
     /// Sets `(lo, hi]` to one piece of value `v` and drops the range's points;
@@ -1236,7 +1255,8 @@ impl Consumed {
 pub struct BatchProgress {
     pub edge: Id,
     pub reset: bool,
-    /// The batch's range. Its points lie inside it.
+    /// The batch's range. Its points lie inside it, but for the keys of
+    /// `outside`.
     pub range: KeyRange,
     /// `At(head, the conditions it was planned under)`; `None` for a key list.
     pub piece: Option<Value>,
@@ -1260,6 +1280,10 @@ pub struct BatchProgress {
     /// the event applies, since the key would then have been held back. The
     /// other way needs no fence: holding back is safe.
     pub fence: bool,
+    /// Keys a re-keyed batch pulled in outside its range (per-key §17), each
+    /// with the digest of its progress the batch read ([`Keyed::key_digest`]):
+    /// the commit applies only over that progress. Sorted by key.
+    pub outside: Vec<(Key, u64)>,
 }
 
 /// Refused unless the batch's input is in the life its plan read, and so is
@@ -1323,6 +1347,14 @@ impl BatchProgress {
         encode_points(&mut body, &mut t, self.points.iter().map(|(k, p)| (k, p)));
         body.uv(self.expect);
         body.u8(self.fence.into());
+        // Last, and only when there are any: a part written before it decodes as it was.
+        if !self.outside.is_empty() {
+            body.uv(self.outside.len() as u64);
+            for (k, digest) in &self.outside {
+                body.bytes(k);
+                body.uv(*digest);
+            }
+        }
         t.encode(e);
         e.buf.extend_from_slice(&body.buf);
     }
@@ -1351,6 +1383,12 @@ impl BatchProgress {
             1 => true,
             t => return format(format!("fence tag {t}")),
         };
+        let mut outside: Vec<(Key, u64)> = vec![];
+        if !d.done() {
+            for _ in 0..d.count()? {
+                outside.push((d.bytes()?.into(), d.uv()?));
+            }
+        }
         Ok(BatchProgress {
             edge,
             reset,
@@ -1362,6 +1400,7 @@ impl BatchProgress {
             points,
             expect,
             fence,
+            outside,
         })
     }
 
@@ -1374,8 +1413,23 @@ impl BatchProgress {
             self.life,
             self.own.as_ref().map(|(o, l)| (&o[..], *l)),
         )?;
-        if self.points.iter().any(|(key, _)| !self.range.contains(key)) {
+        let pulled = |key: &Key| self.outside.binary_search_by(|(k, _)| k.cmp(key)).is_ok();
+        if self
+            .points
+            .iter()
+            .any(|(key, _)| !self.range.contains(key) && !pulled(key))
+        {
             return invalid("a point outside the batch's range");
+        }
+        if self.outside.windows(2).any(|w| w[0].0 >= w[1].0)
+            || self.outside.iter().any(|(key, _)| self.range.contains(key))
+        {
+            return invalid("the keys pulled in outside the range are sorted, and outside it");
+        }
+        if self.outside.iter().any(|(key, d)| k.key_digest(key) != *d) {
+            return invalid(
+                "the edge's progress moved since the batch was planned (at a key it pulled in)",
+            );
         }
         if self.points.windows(2).any(|w| w[0].0 >= w[1].0) {
             return invalid("points out of order");

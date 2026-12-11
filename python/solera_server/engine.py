@@ -159,6 +159,12 @@ class Engine(Attempts, Observing, Sensors, Staleness, Views):
         # (output, partition) -> key -> what a batch loaded of it that nothing explains: an alarm,
         # in memory, until the output's next commit (`tracking.loaded`)
         self.anomalies: dict[tuple, dict] = {}
+        # SRC-5: a source key a load found absent, `(source, key) -> (looks, version)`: how many
+        # times its log had looked then (`source_looks`, commits not made by a load) and the
+        # version it listed. Found absent again once the log looked since and still lists it
+        # there, it is the source misbehaving (`tracking.sources.persistent_absences`).
+        self.absences: dict[tuple, tuple] = {}
+        self.source_looks: dict[str, int] = {}
         self.pollers: dict[str, dict] = {}  # pool workers that asked for work lately
         self._pool_changed = asyncio.Event()
         self.eval_interval = eval_interval
@@ -863,12 +869,6 @@ class Engine(Attempts, Observing, Sensors, Staleness, Views):
                         reason="held back",
                     )
                 return
-            if prepared.get("skip"):
-                commit = self._made(prepared)
-                more = bool(prepared.get("more"))
-                commit["final"] = not more
-                self._finish(task, claim, "skipped", commit=commit, more=more)
-                return
             try:  # under the deploy it was prepared under: nothing awaited since `prepare` returned
                 stage = await self._launch(task, run, attempt, prepared, Generation(self.m, "it launched"))
             except Redeployed as error:  # its outputs' names may be another deploy's: planned again
@@ -1331,6 +1331,20 @@ class Engine(Attempts, Observing, Sensors, Staleness, Views):
         self._commit_guards(task, prepared)
         settle = {"outcome": outcome, "error": error, "retryable": retryable, "delay": delay}
         outputs = result.get("outputs") or {}
+        # A producer with a re-keyed output holds its readers while a key is owed (STA-13): one its
+        # source keeps listing and never serves would hold them for good.
+        rekeyed = self.m.rekeyed(task["asset"])
+        if rekeyed and (found := await core_sources.persistent_absences(self, prepared, result)):
+            for absence in found:  # the reason its readers wait, in the alarm
+                self.anomalies.setdefault((absence["output"], ""), {})[absence["key"]] = absence
+            raise Conflict(
+                "; ".join(
+                    f"source {a['output']!r} lists {a['key']!r} at version {a['version']!r}, and its store "
+                    "served none, again after the source looked: the source is wrong (SRC-5)"
+                    for a in found
+                ),
+                retryable=False,
+            )
         built = await core_commit.build(self.core, task, attempt, prepared, result, outputs)
         async with built.locks:  # the outputs it built: their commits are recorded in turn
             while True:
@@ -1434,6 +1448,8 @@ class Engine(Attempts, Observing, Sensors, Staleness, Views):
         if built.progress is not None:
             commit["progress"] = {WALK: built.progress}
         commit["final"] = not more and outcome in SUCCESS  # a canceled run has no final commit
+        if commit["final"] and built.whole:  # it leaves the partition whole: readers go on (STA-13)
+            commit["whole"] = True
         if result.get("key_outcomes"):  # the history reads them from the result (D178)
             # with the stored outcome of each key the core made other than its class says
             commit["key_outcomes"] = {"stored": core_outcomes.stored(result, built.stored)}
@@ -1515,6 +1531,8 @@ class Engine(Attempts, Observing, Sensors, Staleness, Views):
         (the new path) makes `upsert` a load's report on the source's log at
         that commit (`tracking.sources.record_loads`)."""
 
+        if not (by or "").startswith("load "):  # its log looks again (SRC-5)
+            self.source_looks[name] = self.source_looks.get(name, 0) + 1
         head, generation = self.m.heads.get((name, "")), Generation(self.m)
         # Its delta is named by nothing until recorded: its index is held as read
         # meanwhile, so the orphan collector leaves it be.
@@ -1529,6 +1547,8 @@ class Engine(Attempts, Observing, Sensors, Staleness, Views):
             event["at"] = self.clock()
             self.core.check_payload(event.get("core"))
             self.state.record(event)
+        for key in [*(upsert or ()), *(remove or ())]:  # its log changed them: no longer missing
+            core_sources.forget(self, name, key)
         await self._committed_sources([event])
         return {"changed": True, "ref": ref, "run": event["run"]["id"]}
 

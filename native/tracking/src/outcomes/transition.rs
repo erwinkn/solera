@@ -78,6 +78,9 @@ pub struct Reported {
     pub retry_after: Option<f64>,
     /// How long a transient key keeps retrying from its first failure, in seconds.
     pub retry_for: Option<f64>,
+    /// A re-keyed batch's key that failed because another key of its group
+    /// did (per-key §17): that key. Its failure goes moot with that key's.
+    pub by: Option<super::Key>,
 }
 
 /// One failing key's stored outcome. Times are whole seconds. `deploy` and
@@ -279,6 +282,7 @@ mod tests {
             message: b"ValueError: x".as_slice().into(),
             retry_after: None,
             retry_for: None,
+            by: None,
         }
     }
 

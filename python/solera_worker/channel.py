@@ -128,6 +128,12 @@ class AttemptChannel:
 
         return await self._post("loaded", body)
 
+    async def links(self, body: dict) -> dict:
+        """Who claims the output keys a re-keyed batch's first calls returned:
+        `{"claimants": base64}` (docs/per-key-processing.md §17)."""
+
+        return await self._post("links", body)
+
     async def close(self) -> None:
         await self.transport.close()
 

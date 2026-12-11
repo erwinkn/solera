@@ -9,7 +9,7 @@ from solera.stores import FileStore
 
 from tests.contract.example import Batch, Example
 from tests.contract.harness import Outside, Refused, SourceStore, rebuild
-from tests.contract.test_key import STORED, Checks, busy_project, console
+from tests.contract.test_key import INCOMPLETE, STORED, Checks, busy_project, console, decided
 
 INPUT, UPSTREAM, DEFINITION = "input changed", "upstream stale", "definition changed"
 
@@ -794,8 +794,6 @@ async def test_sta_11_each_commit_logs_whether_it_was_its_runs_last_batch(solera
 # completes (docs/tracking-design.md §10, the full-run verdict). Staleness is
 # exact whenever asked (§6, the staleness verdict).
 
-INCOMPLETE = "upstream incomplete"
-
 
 class Rebuild:
     """`feed` (a keyed source) -> `items` -> `copy` (keyed, `batch_size=2`)
@@ -925,18 +923,6 @@ async def task_of(solera, run: dict, name: str) -> dict:
 
     [task] = [t for t in (await solera.get(f"/runs/{run['id']}"))["tasks"] if t["asset"] == name]
     return task
-
-
-async def decided(solera, run: dict, name: str) -> dict:
-    """`name`'s task in the run once the engine has decided on it: held by
-    a gate, or taken (no longer waiting)."""
-
-    async def done() -> bool:
-        task = await task_of(solera, run, name)
-        return (task.get("held") or [None])[0] == INCOMPLETE or task["status"] not in ("queued", "claimable")
-
-    await solera.until(done)
-    return await task_of(solera, run, name)
 
 
 # -- STA-3 (target) ---------------------------------------------------------------------

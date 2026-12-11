@@ -361,6 +361,10 @@ pub async fn input(
         }
         Answer::Retired { output } => return Ok(Answer::Retired { output }),
     };
+    // The keys it pulled in (per-key §17) are recorded as taken, beside its planned ones.
+    let mut cands = cands;
+    cands.extend(rec.pulled.iter().cloned());
+    cands.sort_by(|a, b| a.key.cmp(&b.key));
     let keys: Vec<&[u8]> = cands.iter().map(|c| &c.key[..]).collect();
     let released = logs.released(ixs, rec, &keys, cleaned).await?;
     Ok(Answer::Found(
@@ -383,6 +387,14 @@ pub async fn received_key(
     ixs: &dyn Indexes,
     cleaned: u64,
 ) -> Result<Answer<Option<Received>>> {
+    if let Some(c) = rec.pulled.iter().find(|c| *c.key == *key) {
+        check(rec)?;
+        if let Some(gone) = logs.gone::<Option<Received>>(rec)? {
+            return Ok(gone);
+        }
+        let released = logs.released(ixs, rec, &[key], cleaned).await?;
+        return Ok(Answer::Found(Some(received(rec, c.clone(), &released))));
+    }
     let listed = rec
         .keys
         .as_ref()

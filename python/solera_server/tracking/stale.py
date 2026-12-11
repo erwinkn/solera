@@ -14,12 +14,15 @@ from . import Core, Generation, Redeployed, outcomes
 from .prepare import conditions
 
 
-async def owes(core: Core, asset: str, partition: str, input, planner, inputs) -> bool:
+async def owes(
+    core: Core, asset: str, partition: str, input, planner, inputs, *, retries: bool = True
+) -> bool:
     """Whether `input` owes the partition a key: under its patterns and the
     conditions it would be processed under now. An edge the partition has not
     read owes whatever upstream holds. A per-key edge's failing key is owed
     once its input changes, or once its retry clock reaches it (STA-3,
-    STA-15): a default run would take it."""
+    STA-15): a default run would take it. Without `retries`, the planner's
+    answer alone: a failing key whose retry is due is not counted."""
 
     m = core.m
     upstream = output_id(input.output, input.partition)
@@ -33,24 +36,43 @@ async def owes(core: Core, asset: str, partition: str, input, planner, inputs) -
     if is_log(m.manifest["outputs"].get(input.output)):  # the commits after the last it read
         return "log" not in held or found["head"] > held["log"]["through"]
     core.attach(upstream, *Tracking.outcome_outputs(edge))  # a per-key edge's records, where it has any
+    own = own_record(core, asset, partition, input)
     request = {
         "mode": "incremental",
         "reset": False,
         "after": None,
         "limit": 1,
         "inputs": [
-            {"edge": edge, "conditions": conditions_now(core, asset, partition, input, planner, inputs)}
+            {
+                "edge": edge,
+                "conditions": conditions_now(core, asset, partition, input, planner, inputs),
+                **({"own": own} if own is not None else {}),
+            }
         ],
     }
     generation = Generation(m)
     try:
         with generation:
             summary = await core.run(core.tracking.plan, request)
-            owed = bool(summary["inputs"][0]["keys"]) or await outcomes.due_now(core, edge)
+            owed = bool(summary["inputs"][0]["keys"]) or (retries and await outcomes.due_now(core, edge))
         generation.check()
     except Redeployed:  # a deploy while it planned: not known, so owed
         return True
     return owed
+
+
+def own_record(core: Core, asset: str, partition: str, input) -> bytes | None:
+    """What says which input keys a per-key partition holds, where it has
+    one (`outcomes.held_id`): a plan reads it where an upstream's new life
+    left the edge's progress `held`."""
+
+    if input.spec.get("each") is None:
+        return None
+    found = outcomes.held_id(core.engine, asset, partition, input)
+    if core.m.core.output(found) is None:
+        return None
+    core.attach(found)
+    return found
 
 
 def conditions_now(core: Core, asset: str, partition: str, input, planner, inputs) -> dict:
@@ -77,7 +99,8 @@ async def owed_keys(
     conds, generation = conditions_now(core, asset, partition, input, planner, inputs), Generation(core.m)
     try:
         with generation:
-            rows, next_ = await core.run(core.tracking.owed, edge, conds, after=after, limit=limit)
+            own = own_record(core, asset, partition, input)
+            rows, next_ = await core.run(core.tracking.owed, edge, conds, own=own, after=after, limit=limit)
         generation.check()
     except Redeployed:
         return None

@@ -303,6 +303,8 @@ pub async fn commit(
                     on_cond,
                     at: p.head,
                     held,
+                    by: r.and_then(|r| r.by.clone()),
+                    dependents: vec![],
                 })
             }
         };
@@ -380,6 +382,23 @@ pub async fn commit(
     {
         return invalid("an outcome reported for a key the batch did not take");
     }
+    let dropped = causes(
+        ixs,
+        &fid,
+        &v.failures,
+        &priors,
+        &mut next,
+        &mut points,
+        &conds,
+    )
+    .await?;
+    // Their keys keep what their records held, as points the batch's
+    // progress part sets: one outside its range joins the keys it sets
+    // there, checked against the progress read now.
+    let mut released = vec![];
+    for (k, r) in &dropped {
+        released.push((k.clone(), moot_point(r, &conds)?));
+    }
 
     let mut counts = v.per_key.counts;
     let mut classes = v.per_key.classes;
@@ -389,7 +408,7 @@ pub async fn commit(
     let mut words: Vec<(Key, Vec<u8>)> = Vec::new();
     let mut due: Vec<(Vec<u8>, bool)> = Vec::new();
     for (k, rec) in &next {
-        let prior = priors.get(k);
+        let prior = priors.get(k).or_else(|| dropped.get(k));
         if let Some(p) = prior {
             tally(p, k, &conds, &mut counts, &mut classes, &mut refs, false)?;
         }
@@ -568,6 +587,17 @@ pub async fn commit(
         if let Part::Batch(b) = part {
             if b.edge == v.edge {
                 set(&mut b.points);
+                for (k, pt) in &released {
+                    if !b.range.contains(k) {
+                        if let Err(i) = b.outside.binary_search_by(|(x, _)| x.cmp(k)) {
+                            b.outside.insert(i, (k.clone(), keyed.key_digest(k)));
+                        }
+                    }
+                    match b.points.binary_search_by(|(x, _)| x.cmp(k)) {
+                        Ok(i) => b.points[i].1 = pt.clone(),
+                        Err(i) => b.points.insert(i, (k.clone(), pt.clone())),
+                    }
+                }
             }
         }
     }
@@ -705,6 +735,16 @@ pub async fn catch_up(
             None => break,
         }
     }
+    // A failure that is another key's (a re-keyed batch's group, per-key §17)
+    // goes moot with it: the key is owed with no failure, and its next batch
+    // meets its group's inputs as they are. The cause's record names them.
+    let named: Vec<Key> = gone
+        .values()
+        .flat_map(|r| &r.dependents)
+        .filter(|d| !gone.contains_key(*d))
+        .cloned()
+        .collect();
+    gone.extend(reached(ixs, &fid, &v.failures, named, |by| gone.contains_key(by)).await?);
     let mut counts = v.per_key.counts;
     let mut classes = v.per_key.classes;
     let mut refs = v.per_key.refs.clone();
@@ -779,6 +819,114 @@ pub async fn catch_up(
         points,
     }));
     Ok(Some(parts))
+}
+
+/// The keys whose failure records tie them to one of `keys` (sorted,
+/// distinct) through a group that did not commit (per-key §17): those whose
+/// records name one of them as their cause (read through the lists the
+/// causes' records keep, each checked against its own record), and the
+/// causes their own records name. A batch that processes one key of such a
+/// group brings the others along, whichever it meets first.
+pub async fn relatives(
+    ixs: &dyn Indexes,
+    fid: &Id,
+    out: &Output,
+    keys: &[&[u8]],
+) -> Result<std::collections::BTreeSet<Key>> {
+    let recs = records(ixs, fid, out, keys).await?;
+    let mut found: std::collections::BTreeSet<Key> =
+        recs.values().filter_map(|r| r.by.clone()).collect();
+    let named: Vec<Key> = recs.values().flat_map(|r| &r.dependents).cloned().collect();
+    if !named.is_empty() {
+        found.extend(
+            reached(ixs, fid, out, named, |by| recs.contains_key(by))
+                .await?
+                .into_keys(),
+        );
+    }
+    Ok(found)
+}
+
+/// The records of `named` whose cause (`Record::by`) `changes`: those a
+/// change of their cause's record takes with it.
+async fn reached(
+    ixs: &dyn Indexes,
+    fid: &Id,
+    out: &Output,
+    mut named: Vec<Key>,
+    changes: impl Fn(&Key) -> bool,
+) -> Result<BTreeMap<Key, Record>> {
+    named.sort_unstable();
+    named.dedup();
+    let keys: Vec<&[u8]> = named.iter().map(|k| k.as_ref()).collect();
+    let mut found = records(ixs, fid, out, &keys).await?;
+    found.retain(|_, r| r.by.as_ref().is_some_and(&changes));
+    Ok(found)
+}
+
+/// Causes and the keys they failed (per-key §17): a record that names a
+/// cause never outlives or contradicts the cause's own. Of `next`, the
+/// records a commit writes (None: the record goes): one made now whose
+/// cause has none made now goes with it, its key keeping what it held (a
+/// point in `points`); each cause gets the keys made now that name it. And
+/// the records of keys the commit does not write, which a cause whose
+/// record it writes or drops names (its prior record lists them, `priors`),
+/// go: returned, for the commit to drop and leave their keys owed with no
+/// failure.
+async fn causes(
+    ixs: &dyn Indexes,
+    fid: &Id,
+    out: &Output,
+    priors: &BTreeMap<Key, Record>,
+    next: &mut BTreeMap<Key, Option<Record>>,
+    points: &mut Vec<(Key, Point)>,
+    conds: &Conds,
+) -> Result<BTreeMap<Key, Record>> {
+    let orphans: Vec<Key> = next
+        .iter()
+        .filter(|(_, r)| {
+            let by = r.as_ref().and_then(|r| r.by.as_ref());
+            by.is_some_and(|by| !matches!(next.get(by), Some(Some(c)) if c.by.is_none()))
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    for k in orphans {
+        let rec = next
+            .get_mut(&k)
+            .and_then(Option::take)
+            .expect("a record made now");
+        points.push((k.clone(), moot_point(&rec, conds)?));
+        if !priors.contains_key(&k) {
+            next.remove(&k);
+        }
+    }
+    let named: Vec<Key> = priors
+        .iter()
+        .filter(|(k, _)| next.contains_key(*k))
+        .flat_map(|(_, r)| &r.dependents)
+        .filter(|d| !next.contains_key(*d))
+        .cloned()
+        .collect();
+    let dropped = if named.is_empty() {
+        BTreeMap::new()
+    } else {
+        reached(ixs, fid, out, named, |by| next.contains_key(by)).await?
+    };
+    for k in dropped.keys() {
+        next.insert(k.clone(), None);
+    }
+    let mut lists: BTreeMap<Key, Vec<Key>> = BTreeMap::new();
+    for (k, r) in next.iter() {
+        if let Some(by) = r.as_ref().and_then(|r| r.by.as_ref()) {
+            lists.entry(by.clone()).or_default().push(k.clone());
+        }
+    }
+    for (c, ds) in lists {
+        if let Some(Some(r)) = next.get_mut(&c) {
+            r.dependents = ds;
+        }
+    }
+    Ok(dropped)
 }
 
 /// Lowers what a pass covers to what a record carries (§9's deploy_min).

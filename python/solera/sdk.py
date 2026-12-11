@@ -1328,6 +1328,24 @@ def hints(name: str, fn: Callable) -> dict[str, Any]:
         raise RegistrationError(f"{name}: its annotations do not resolve: {error}") from error
 
 
+def keyed_like(key: str, upstream: str) -> bool:
+    """Whether an output keyed by `key` is keyed like a per-key input whose
+    upstream is keyed by `upstream` (docs/per-key-processing.md §17): the
+    same column. An output keyed by `keyed=True` takes its keys from the
+    input's, and an upstream declared `keyed=True` has no key column, so
+    neither is ever re-keyed."""
+
+    return key == KEYS or upstream == KEYS or key == upstream
+
+
+def _rekeyed(spec: dict, info: dict) -> dict:
+    """A per-key input's manifest entry, saying which outputs it re-keys."""
+
+    if "each" in spec and "rekeyed" in info:
+        spec["each"] = {**spec["each"], "rekeyed": info["rekeyed"]}
+    return spec
+
+
 def dict_arg(t: Any) -> Any | None:
     """`X` of a `dict[str, X]` or `Mapping[str, X]` annotation — an input by
     partition (a whole fan-in) or by key (a per-key incremental batch) — else None."""
@@ -1564,10 +1582,11 @@ class Project:
         return entry.output
 
     @staticmethod
-    def _check_each(name: str, asset: Asset, info: dict, param: str) -> None:
+    def _check_each(name: str, asset: Asset, info: dict, param: str, upstream: dict) -> list[str]:
         """A per-key incremental input (`each=True`, docs/per-key-processing.md
         §5): one per asset, the asset's only incremental input, and every
-        output keyed by the input's key."""
+        output keyed. Returns the outputs keyed otherwise than the input
+        (§17), which record the input keys each of their keys came from."""
 
         others = [p for p, e in info["inputs"].items() if p != param and isinstance(e, Incremental)]
         if others:
@@ -1581,6 +1600,7 @@ class Project:
                 raise RegistrationError(
                     f"{name}: output {output.name} of a per-key asset must be keyed (key= or keyed=True)"
                 )
+        return [o.name for o in asset.outputs if not keyed_like(o.key, upstream["key"])]
 
     def _build(self) -> dict:
         for store_name in self.stores:
@@ -1666,8 +1686,15 @@ class Project:
                         raise RegistrationError(
                             f"{name}: per-key input {param!r} (each=True) needs a keyed upstream"
                         )
+                    several = False
                     if input.each:
-                        self._check_each(name, asset, info, param)
+                        rekeyed = self._check_each(name, asset, info, param, upstream)
+                        if rekeyed:
+                            info["rekeyed"] = {"outputs": rekeyed}
+                            # `dict[str, T]`: a call may be given several input keys (§17).
+                            several = dict_arg(annotation) is not None
+                            if several:
+                                info["rekeyed"]["several"] = True
                     if is_ref_type(annotation):
                         raise RegistrationError(
                             f"{name}: Incremental input {param!r} cannot be ref-annotated (§5)"
@@ -1676,7 +1703,7 @@ class Project:
                         raise RegistrationError(f"{name}: store-bound input {param!r} is unannotated (§11)")
                     from .stores import Commits, Keys, in_place
 
-                    loaded = dict[str, annotation] if input.each else annotation
+                    loaded = dict[str, annotation] if input.each and not several else annotation
                     if log:  # the engine keeps a log's rows, unless its store writes in place
                         if in_place(store) and not store.can_load(loaded, Commits):
                             raise RegistrationError(
@@ -1872,7 +1899,7 @@ class Project:
             manifest_assets[name] = {
                 "outputs": [o.spec(asset.name) for o in asset.outputs],
                 "inputs": {
-                    p: {**e.spec(p), "load": _load_intent(e, hints_by_asset[name].get(p))}
+                    p: _rekeyed({**e.spec(p), "load": _load_intent(e, hints_by_asset[name].get(p))}, info)
                     for p, e in info["inputs"].items()
                 },
                 "deps": info["deps"],

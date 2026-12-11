@@ -3,8 +3,9 @@
 at another version than the one its plan read from the upstream's log. Its
 worker asks, as it loads, which of those keys to hold back:
 
-- the upstream is rebuilding (a full run under way), or started over since
-  the batch planned: every such key is held back, since the rows are from
+- the upstream's head is incomplete (a full run under way, or a run of a
+  producer with a re-keyed output, STA-13), or it started over since the
+  batch planned: every such key is held back, since the rows are from
   the middle of a rebuild;
 - the upstream's log now lists the key at the version loaded (its producer
   committed since the plan), or absent as loaded: processed as loaded;
@@ -25,8 +26,10 @@ from __future__ import annotations
 from . import Core
 
 
-def rebuilding(core: Core, output: str, partition: str, head: int) -> bool:
-    """Whether an output is mid full run, or started over after commit `head`."""
+def incomplete(core: Core, output: str, partition: str, head: int) -> bool:
+    """Whether an output's head is partial (`Model.partial`: mid full run, or
+    mid run of a producer with a re-keyed output), or it started over after
+    commit `head`."""
 
     m = core.m
     if m.partial(output, partition, m.axis_head(output, partition)):
@@ -45,7 +48,7 @@ async def held(core: Core, prepared: dict, found: dict) -> dict:
         if plan.get("kind") != "core" or not loaded:
             continue
         output, partition = plan["output"], plan["upstream_partition"]
-        if rebuilding(core, output, partition, plan["head"]):
+        if incomplete(core, output, partition, plan["head"]):
             out[param] = sorted(key for key, _ in loaded)
             continue
         log, listed = {}, m.core_output(output, partition)

@@ -85,6 +85,53 @@ struct Entries {
 }
 
 impl Entries {
+    fn new(ix: &ChangeIndex, out: &Output, spec: &Spec<'_>) -> Result<Entries> {
+        if out.layers.iter().any(|l| l.path == spec.path) {
+            return invalid(format!("the layer path {} is written twice", spec.path));
+        }
+        let nc = NewCommit {
+            commit: out.head + 1,
+            time_ms: spec.time_ms,
+            producer: spec.producer,
+            live_before: out.live,
+            clear: spec.mode == Mode::Clear,
+        };
+        Ok(Entries {
+            w: ix.commit_writer(spec.path, nc)?,
+            added: 0,
+            updated: 0,
+            removed: 0,
+            keys: (spec.collect > 0).then(Changed::default),
+            collect: spec.collect,
+            version: spec.version,
+        })
+    }
+
+    async fn finish(self, output: &Id, out: &Output, spec: &Spec<'_>) -> Result<Option<Built>> {
+        let Some(layer) = self.w.finish().await? else {
+            return Ok(None);
+        };
+        let cleared = if spec.mode == Mode::Clear {
+            out.live
+        } else {
+            0
+        };
+        let removed = self.removed + cleared;
+        Ok(Some(Built {
+            part: OutputCommit {
+                output: output.clone(),
+                life: out.life,
+                layer,
+                live: out.live + self.added - removed,
+                ends_full_run: spec.ends_full_run,
+            },
+            added: self.added,
+            updated: self.updated,
+            removed,
+            keys: self.keys.filter(|_| cleared == 0),
+        }))
+    }
+
     async fn put(&mut self, key: &[u8], change: Change<'_>, old: Version<'_>) -> Result<()> {
         let new = match change {
             Change::Upsert(None) => Version::Int(self.version),
@@ -124,32 +171,15 @@ pub async fn build(
     changes: &mut dyn Source,
 ) -> Result<Option<Built>> {
     let ix = ixs.index(output)?;
-    if out.layers.iter().any(|l| l.path == spec.path) {
-        return invalid(format!("the layer path {} is written twice", spec.path));
-    }
-    let head = out.head;
-    let commit = head + 1;
     if let Mode::Report(at) = spec.mode {
-        if at > head {
-            return invalid(format!("a load at commit {at}, after the head {head}"));
+        if at > out.head {
+            return invalid(format!(
+                "a load at commit {at}, after the head {}",
+                out.head
+            ));
         }
     }
-    let nc = NewCommit {
-        commit,
-        time_ms: spec.time_ms,
-        producer: spec.producer,
-        live_before: out.live,
-        clear: spec.mode == Mode::Clear,
-    };
-    let mut e = Entries {
-        w: ix.commit_writer(spec.path, nc)?,
-        added: 0,
-        updated: 0,
-        removed: 0,
-        keys: (spec.collect > 0).then(Changed::default),
-        collect: spec.collect,
-        version: spec.version,
-    };
+    let mut e = Entries::new(ix, out, &spec)?;
     let mut ch = Changes::new();
     match spec.mode {
         Mode::Replace => replace(ix, out, changes, &mut ch, &mut e).await?,
@@ -166,28 +196,29 @@ pub async fn build(
             }
         }
     }
-    let Some(layer) = e.w.finish().await? else {
-        return Ok(None);
-    };
-    let cleared = if spec.mode == Mode::Clear {
-        out.live
-    } else {
-        0
-    };
-    let removed = e.removed + cleared;
-    Ok(Some(Built {
-        part: OutputCommit {
-            output: output.clone(),
-            life: out.life,
-            layer,
-            live: out.live + e.added - removed,
-            ends_full_run: spec.ends_full_run,
-        },
-        added: e.added,
-        updated: e.updated,
-        removed,
-        keys: e.keys.filter(|_| cleared == 0),
-    }))
+    e.finish(output, out, &spec).await
+}
+
+/// A patch ([`Mode::Patch`]) whose keys' versions at the head the caller
+/// read already: `replaced(i)` is the version of `changes`' key `i`. Built
+/// as [`build`] builds it, without reading them again.
+pub async fn build_replacing<'r>(
+    ixs: &dyn Indexes,
+    output: &Id,
+    out: &Output,
+    spec: Spec<'_>,
+    changes: &Changes,
+    replaced: impl Fn(usize) -> Version<'r>,
+) -> Result<Option<Built>> {
+    if spec.mode != Mode::Patch {
+        return invalid("a commit whose replaced versions are given is a patch");
+    }
+    let mut e = Entries::new(ixs.index(output)?, out, &spec)?;
+    for i in 0..changes.len() {
+        e.put(changes.key(i), changes.change(i), replaced(i))
+            .await?;
+    }
+    e.finish(output, out, &spec).await
 }
 
 /// One chunk of a patch: its keys' state at the head, by one `get`.

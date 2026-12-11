@@ -18,6 +18,7 @@
 //! - [`commit`]: output and source commits (B4).
 //! - [`log`]: outputs that only append, read by commit.
 //! - [`lineage`]: what a batch received, recomputed from its record (B10).
+//! - [`links`]: which input keys a re-keyed per-key output's keys came from.
 //! - [`retain`]: the cut, merges and cleanup (B9).
 
 pub mod codec;
@@ -26,6 +27,7 @@ pub mod due;
 pub mod error;
 pub mod event;
 pub mod lineage;
+pub mod links;
 pub mod log;
 pub mod outcomes;
 pub mod plan;

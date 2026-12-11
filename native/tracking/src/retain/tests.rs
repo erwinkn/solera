@@ -355,6 +355,7 @@ impl Model {
             points: vec![],
             expect: a.expect,
             fence: false,
+            outside: vec![],
         };
         self.apply(Part::Batch(part))
             .map_err(|e| format!("a batch planned at {} was refused: {e}", a.head))?;
@@ -378,6 +379,7 @@ impl Model {
             output_commit: None,
             keys: None,
             waiting: vec![],
+            pulled: vec![],
         };
         let run = self.name("r");
         self.runs
@@ -790,6 +792,7 @@ fn a_merge_is_refused_unless_it_replaces_adjacent_layers_folds_within_the_cut_an
         points: vec![],
         expect: read_digest(&Default::default(), false, &KeyRange::all()),
         fence: false,
+        outside: vec![],
     }))
     .unwrap();
     let e = m.t.check_event(&Event::of(vec![Part::Merged(fold)]));
@@ -870,6 +873,7 @@ fn a_merge_to_a_held_path_writes_nothing_and_a_merge_shares_no_event() {
         points: vec![],
         expect: read_digest(&Default::default(), false, &KeyRange::all()),
         fence: false,
+        outside: vec![],
     });
     let e =
         m.t.check_event(&Event::of(vec![Part::Merged(ok.clone()), batch]))
@@ -907,6 +911,7 @@ fn a_batch_whose_input_folded_past_its_head_is_refused() {
             points: vec![],
             expect: read_digest(&Default::default(), false, &KeyRange::all()),
             fence: false,
+            outside: vec![],
         })
     };
     for key_list in [false, true] {
@@ -1079,6 +1084,7 @@ fn record_pins_hold_the_oldest_replaced_piece_and_the_own_head() {
         output_commit: None,
         keys: None,
         waiting: vec![],
+        pulled: vec![],
     };
     let by = Holder::Run(b"r".as_slice().into());
     assert_eq!(
@@ -1273,6 +1279,7 @@ fn an_edge_moves_to_another_output_only_holding_nothing_of_the_one_it_reads() {
             points,
             expect: read_digest(&Default::default(), false, &KeyRange::all()),
             fence: false,
+            outside: vec![],
         })
     };
     // holding nothing, an edge moves, and names the output it moves to

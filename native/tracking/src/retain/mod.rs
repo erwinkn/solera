@@ -22,7 +22,7 @@ use solera_index::LayerRef;
 
 use crate::codec::{Dec, Enc};
 use crate::error::{invalid, Result};
-use crate::outcomes::{DUE, FAILURES, PASS};
+use crate::outcomes::{DUE, FAILURES, INVERSE, LINKS, PASS};
 use crate::state::{Id, Tracking};
 
 pub use cut::{
@@ -338,7 +338,8 @@ impl Retire {
             ));
         }
         if let [0, kind, edge @ ..] = &self.output[..] {
-            if [FAILURES, DUE, PASS].contains(kind) && t.per_key.contains_key(edge) {
+            if [FAILURES, DUE, PASS, LINKS, INVERSE].contains(kind) && t.per_key.contains_key(edge)
+            {
                 return invalid(format!(
                     "{} holds the records of edge {}, and goes with it",
                     name(&self.output),

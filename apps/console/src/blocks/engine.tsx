@@ -60,8 +60,8 @@ export function useAttention(): { concerns: Concern[]; ready: boolean } {
   }
   const stuck = diagnostics.data?.stuck_cleanups.length ?? 0
   if (stuck) out.push({ id: "cleanups", tone: "stale", text: `${plural(stuck, "cleanup")} gave up and ${stuck === 1 ? "needs" : "need"} clearing.`, href: "/engine" })
-  for (const partial of diagnostics.data?.incomplete_full_runs ?? [])
-    out.push({ id: `partial:${partial.output}:${partial.partition}`, tone: "stale", text: <><span className="name">{partial.asset}</span> {partitionLabel(partial.partition)} was left in the middle of a full run. Its readers wait until it runs again.</>, href: `/assets/${encodeURIComponent(partial.asset)}` })
+  for (const partial of diagnostics.data?.incomplete_outputs ?? [])
+    out.push({ id: `partial:${partial.output}:${partial.partition}`, tone: "stale", text: <><span className="name">{partial.asset}</span> {partitionLabel(partial.partition)} {partial.paused ? "is paused in the middle of a run" : partial.owed ? <>still owes <span className="mono">{partial.owed}</span></> : "was left in the middle of a run"}. Its readers wait until it is whole again.</>, href: `/assets/${encodeURIComponent(partial.asset)}` })
   if (manifest.data?.errors.length) out.push({ id: "manifest", tone: "failed", text: `The project has ${plural(manifest.data.errors.length, "error")} in its definition.`, href: "/engine" })
   const rank = { failed: 0, stale: 1, waiting: 2, running: 3, idle: 4, ok: 5 }
   out.sort((a, b) => rank[a.tone] - rank[b.tone])

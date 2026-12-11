@@ -375,7 +375,7 @@ async def test_a_producer_stopped_midway_is_not_complete_because_its_upstream_is
         "report task": (task.get("status"), task.get("held")),
         "incomplete": sorted(full.waiting(eng)),
         "running": sorted(full.running(eng.core)),
-        "stopped": full.stopped(eng),
+        "stopped": await full.stopped(eng),
         "leaf complete_known": eng._complete_known("leaf", ""),
         "walking": sorted(eng.m.walking()),
     }
@@ -687,7 +687,7 @@ async def test_a_new_upstream_key_closes_the_gate_on_an_unchanged_output(solera)
     reader = await solera.submit("report")
     await solera.settle(0.5)
     task = await task_of(solera, reader, "report")
-    stopped = full.stopped(solera.engine)
+    stopped = await full.stopped(solera.engine)
     await solera.cancel(reader["id"])
     assert task["status"] == "succeeded", (
         f"copy's content did not change, yet its reader now waits: held={task.get('held')} alarm={stopped}"
